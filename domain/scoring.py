@@ -1,5 +1,5 @@
 """
-领域层打分与提示词纯函数。零 IO。
+领域层检索与打分纯函数。零 IO。
 
 关键词检索免分词库：候选集由 FTS5 trigram（或 LIKE 降级）给出，
 term 抽取是确定性的中文连续串 + ASCII 词切分。
@@ -7,11 +7,11 @@ term 抽取是确定性的中文连续串 + ASCII 词切分。
 
 from __future__ import annotations
 
-import json
 import math
 import re
-import time
 from dataclasses import dataclass
+
+from .models import Memory
 
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-zA-Z0-9_]+")
 
@@ -88,14 +88,11 @@ def recency_factor(now: float, created_at: float, half_life_hours: float,
 class RecallCandidate:
     """融合排序的候选：策略命中的记忆 + 各策略原始得分。"""
 
-    memory: object  # domain.models.Memory
+    memory: Memory
     kw_score: float = 0.0
     emb_score: float = 0.0
     graph_score: float = 0.0
-
-    @property
-    def memory_id(self) -> str:
-        return self.memory.id
+    adapter_score: float = 0.0
 
 
 def fuse_candidates(
@@ -140,9 +137,9 @@ def fuse_candidates(
         strength = max(0.05, min(1.0, strength))
         score = base * recency_factor(now, cand.memory.created_at, half_life_hours) * strength
         if score >= threshold:
-            cand.adapter_score = score  # type: ignore[attr-defined]
+            cand.adapter_score = score
             scored.append(cand)
-    scored.sort(key=lambda c: getattr(c, "adapter_score", 0.0), reverse=True)
+    scored.sort(key=lambda c: c.adapter_score, reverse=True)
     return scored[: max(0, limit)]
 
 
@@ -173,177 +170,14 @@ def find_mentioned_elements(
     return hits
 
 
-def build_analysis_prompt(
-    known_elements: dict[str, list[str]],
-    active_sessions: list[dict],
-    completed_summaries: list[str],
-    messages: list[dict],
-    persona_text: str,
-    max_session_rounds: int = 5,
-    max_completed_sessions: int = 5,
-) -> str:
-    """构造记忆形成 LLM 的 prompt（JSON 输出契约见 formation.parse_analysis）。"""
-    lines: list[str] = []
-    lines.append(
-        "你是记忆整理模块。阅读下面的新消息与已知上下文，整理话题会话并产出结构化记忆。"
-    )
-    if persona_text:
-        lines.append(f"当前人格设定（用于语言风格和对“我”的行为理解）：{persona_text}")
-    lines.append("已知要素（已存在的实体，优先复用同一名称，不要重复创建）：")
-    for cat, names in known_elements.items():
-        if names:
-            lines.append(f"- {cat}: {', '.join(names[:40])}")
-    if active_sessions:
-        lines.append("进行中的会话：")
-        for s in active_sessions:
-            lines.append(
-                f"- {s.get('id','')}: 话题「{s.get('topic','')}」（已 {s.get('rounds',0)} 轮）摘要：{s.get('summary','')}"
-            )
-    if completed_summaries:
-        lines.append("最近已完成的会话摘要：")
-        # 上游按 updated_at DESC 传入（最新在前），取前缀即最近 N 条
-        for s in completed_summaries[: max(0, max_completed_sessions)]:
-            lines.append(f"- {s}")
-    lines.append("新消息（带索引）：")
-    for m in messages:
-        lines.append(f"[{m['seq']}] {m['sender_name']}({m['sender_id']}): {m['content']}")
-
-    lines.append(
-        """
-输出：仅输出一个 JSON 对象，不要任何解释文字。JSON 格式：
-{"sessions": [{
-  "session_id": "沿用已有 id 或新建 s1",
-  "topic": "话题简述",
-  "status": "ongoing|completed",
-  "new_message_indices": [上面消息的索引数字],
-  "rounds": 本会话累计轮次(数字),
-  "keywords": ["关键词"],
-  "emotion": "情绪",
-  "summary": "已完成会话才需要：一段摘要",
-  "memory": {"confidence": 0-1, "strength": "high/normal/max",
-             "details": "背景", "emotion": "情绪",
-             "participants": ["人名"], "location": "地点",
-             "tags": ["标签"], "content": "值得长期记住的内容",
-             "user_opinion": "用户观点", "assistant_opinion": "助手观点"},
-  "elements": [{"name": "实体名", "category": "person|object|place|action|trait",
-                "role": "与记忆的角色关系"}],
-  "relations": [{"from": "实体A", "to": "实体B", "relation": "关系短语"}],
-  "impression": {"person": "人名", "summary": "对TA的新印象", "score_delta": -0.2~0.2}
-}]}
-规则：
-- memory.content 必须是脱离当次对话也能看懂的一句话记忆。
-"""
-        f"- 会话 rounds 达到或超过 max_session_rounds（当前为 {max_session_rounds}）"
-        "时必须输出 status='completed' 并提供 summary 与 memory。"
-        """
-- 只有 status=completed 的会话才生成 memory/summary。
-- relations 只写你确认存在且值得记的关系；不要为了关联而编造。
-- elements 的 category 从 person/object/place/action/trait 中选择。
-"""
-    )
-    return "\n".join(lines)
-
-
-def _strip_trailing_commas_outside_strings(text: str) -> str:
-    """删除 JSON 字符串字面量之外的尾逗号（`,}` / `,]`），不触碰字符串内容。"""
-    out: list[str] = []
-    in_string = False
-    escaped = False
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_string:
-            out.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-        elif ch == ",":
-            j = i + 1
-            while j < n and text[j] in " \t\r\n":
-                j += 1
-            if j < n and text[j] in "}]":
-                i += 1
-                continue
-            out.append(ch)
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def parse_analysis(raw: str) -> dict | None:
-    """宽松解析 LLM 输出的 JSON（容忍前后缀/尾逗号），失败返回 None。"""
-    if not raw:
-        return None
-    text = raw.strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    candidate = text[start : end + 1]
-    for attempt in (candidate, _strip_trailing_commas_outside_strings(candidate)):
-        try:
-            data = json.loads(attempt)
-        except (TypeError, ValueError):
-            continue
-        if isinstance(data, dict) and isinstance(data.get("sessions"), list):
-            return data
-    return None
-
-
-def build_injection_text(
-    memories: list,
-    impressions_summary: str,
-    active_topics: str,
-    open_questions: str,
-    sender_name: str,
-) -> str:
-    """拼装注入块（【人物印象】/【当前话题】/【待回应】/【相关记忆】）。"""
-    blocks: list[str] = []
-    if impressions_summary:
-        blocks.append(impressions_summary)
-    if active_topics:
-        blocks.append(f"【当前话题】{active_topics}")
-    if open_questions:
-        blocks.append(f"【待回应】{open_questions}")
-    if memories:
-        mem_lines = ["【相关记忆】"]
-        for i, cand in enumerate(memories, 1):
-            mem = cand.memory if hasattr(cand, "memory") else cand
-            time_str = ""
-            ts = getattr(mem, "created_at", None)
-            if ts:
-                time_str = f"({time.strftime('%Y-%m-%d', time.localtime(ts))}) "
-            content = getattr(mem, "content", "")
-            participants = getattr(mem, "participants", []) or []
-            if sender_name and sender_name in participants:
-                mem_lines.append(f"{i}. {time_str}我记得：{content}")
-            else:
-                mem_lines.append(f"{i}. {time_str}{content}")
-        blocks.append("\n".join(mem_lines))
-    return "\n\n".join(blocks)
-
-
 __all__ = [
     "RecallCandidate",
-    "build_analysis_prompt",
-    "build_injection_text",
     "extract_terms",
     "find_mentioned_elements",
     "fts_match_clause",
     "fts_terms",
     "fuse_candidates",
     "kw_overlap",
-    "parse_analysis",
     "recency_factor",
     "short_terms",
 ]

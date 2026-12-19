@@ -9,10 +9,14 @@ from __future__ import annotations
 import inspect
 import logging
 import re
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
 from ..domain.models import CATEGORIES, CATEGORY_NAMES, Memory, Session
-from ..domain.scoring import build_analysis_prompt, parse_analysis
+from ..domain.prompts import (
+    DEFAULT_GENERATION_TEMPLATE,
+    build_analysis_prompt,
+    parse_analysis,
+)
 from ..storage.repository import MemoryRepository, new_id
 
 logger = logging.getLogger("memora.formation")
@@ -89,6 +93,7 @@ class FormationService:
         recent_completed_count: int = 5,
         history_count: int = 24,
         persona_fn: Callable[[], Awaitable[str] | str] | None = None,
+        prompt_template: str = "",
     ) -> None:
         self.repo = repo
         self.ask = ask
@@ -96,6 +101,7 @@ class FormationService:
         self.recent_completed_count = max(1, int(recent_completed_count))
         self.history_count = max(1, int(history_count))
         self.persona_fn = persona_fn
+        self.prompt_template = prompt_template or DEFAULT_GENERATION_TEMPLATE
 
     async def flush_scope(self, scope_id: str, now: float) -> dict:
         """分析一个 scope 的缓冲并落库。返回统计供日志/指令展示。"""
@@ -144,12 +150,13 @@ class FormationService:
                 if inspect.isawaitable(result):
                     result = await result
                 persona_text = result or ""
-            except Exception:
+            except Exception:  # noqa: BLE001
                 persona_text = ""
         return build_analysis_prompt(
             known, active, completed, messages, persona_text,
             max_session_rounds=self.max_session_rounds,
             max_completed_sessions=self.recent_completed_count,
+            template=self.prompt_template,
         )
 
     async def _ask_with_retry(self, prompt: str) -> str:
@@ -161,8 +168,6 @@ class FormationService:
     def _apply(self, sessions: list[dict], scope_id: str, now: float) -> dict:
         stats = {"sessions": 0, "memories": 0, "elements": 0, "relations": 0,
                  "impressions": 0}
-        if not isinstance(sessions, list):
-            sessions = []
         name_index = self._name_index(scope_id)
         for item in sessions:
             if not isinstance(item, dict):
@@ -182,7 +187,7 @@ class FormationService:
                 )
                 if memory is not None:
                     stats["memories"] += 1
-                    for name, (elem_id, role) in elem_map.items():
+                    for elem_id, role in elem_map.values():
                         self.repo.link_memory_element(memory.id, elem_id, role)
                     for p in memory.participants:
                         if p in elem_map:
@@ -254,17 +259,9 @@ class FormationService:
 
     def _apply_memory(
         self, item: dict, scope_id: str, now: float,
-        normalized_status: str | None = None,
+        normalized_status: str,
     ) -> Memory | None:
         """只有 completed（含达到最大轮次强制完结）会话才生成记忆。"""
-        if normalized_status is None:
-            try:
-                rounds = max(0, int(item.get("rounds") or 0))
-            except (TypeError, ValueError):
-                rounds = 0
-            normalized_status = _normalize_status(
-                item.get("status"), rounds, self.max_session_rounds
-            )
         if normalized_status != "completed":
             return None
         mem_data = item.get("memory")

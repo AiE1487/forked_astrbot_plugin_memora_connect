@@ -1,11 +1,4 @@
 {
-  "enable_memory_system": {
-    "description": "启用记忆系统",
-    "type": "bool",
-    "hint": "总开关，关闭后插件停止整理与召回",
-    "default": true,
-    "obvious_hint": true
-  },
   "enable_group_isolation": {
     "description": "群聊/私聊隔离",
     "type": "bool",
@@ -97,11 +90,17 @@
     "hint": "单次整理最多送多少条消息给模型",
     "default": 24
   },
-  "open_topic_retention_days": {
-    "description": "未回应话题保留天数",
-    "type": "int",
-    "hint": "仅最近该天数内的话题会注入对话",
-    "default": 7
+  "memory_generation_prompt": {
+    "description": "记忆生成提示词（高级）",
+    "type": "text",
+    "hint": "留空使用内置默认模板；支持占位符 {persona} {known_elements} {active_sessions} {completed_summaries} {messages}，其中 {messages} 必填；JSON 输出契约由插件固定追加、不可修改；缺少 {messages} 或含未知占位符时告警并回退默认模板",
+    "default": ""
+  },
+  "memory_injection_prompt": {
+    "description": "记忆注入提示词（高级）",
+    "type": "text",
+    "hint": "留空使用内置默认模板；支持占位符 {impressions} {current_topics} {open_questions} {memories}，块标题由插件固定生成，删除某占位符即停用对应块；含未知占位符时告警并回退默认模板",
+    "default": ""
   },
   "llm_provider": {
     "description": "整理记忆用 LLM",

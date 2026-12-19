@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from conftest import load_plugin_modules  # noqa: E402
+from conftest import load_plugin_modules
 
 mods = load_plugin_modules(
     [
@@ -19,12 +19,12 @@ mods = load_plugin_modules(
         "storage.repository",
         "domain.models",
         "domain.scoring",
-        "memory.visualization",
+        "application.visualization",
     ]
 )
 models = mods["memora.domain.models"]
 repo_mod = mods["memora.storage.repository"]
-vis_mod = mods["memora.memory.visualization"]
+vis_mod = mods["memora.application.visualization"]
 Memory = models.Memory
 Session = models.Session
 
@@ -206,6 +206,46 @@ class TestElementsAndConnections:
         finally:
             repo.close()
 
+    def test_get_or_create_updates_category(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            created = repo.get_or_create_element("s1", "张三", "person", 1.0)
+            updated = repo.get_or_create_element("s1", "张三", "place", 5.0)
+            assert updated.id == created.id
+            assert updated.category == "place"
+            assert updated.created_at == 1.0
+            assert updated.last_accessed == 1.0
+            assert repo.get_element(created.id).category == "place"
+            fallback = repo.get_or_create_element("s1", "张三", "未知", 6.0)
+            assert fallback.category == "trait"
+            assert repo.get_element(created.id).category == "trait"
+        finally:
+            repo.close()
+
+    def test_list_elements_empty_scope_returns_all_scopes(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            e1 = repo.get_or_create_element("g1", "张三", "person", 1.0)
+            e2 = repo.get_or_create_element("g2", "火锅", "object", 2.0)
+            repo.upsert_memory(_memory("m1", scope="g1", content="c1", created_at=1.0))
+            repo.upsert_memory(_memory("m2", scope="g2", content="c2", created_at=2.0))
+            repo.link_memory_element("m1", e1.id, "subject")
+            repo.link_memory_element("m2", e1.id, "")
+
+            all_elems = {e.id: e for e in repo.list_elements("")}
+            assert set(all_elems) == {e1.id, e2.id}
+            got = all_elems[e2.id]
+            assert got.scope_id == "g2"
+            assert got.name == "火锅"
+            assert got.category == "object"
+            assert got.created_at == 2.0
+            assert got.last_accessed == 2.0
+            assert got.access_count == 0
+            assert [e.id for e in repo.list_elements("g1")] == [e1.id]
+            assert [m.id for m in repo.get_element_memories(e1.id)] == ["m2", "m1"]
+        finally:
+            repo.close()
+
     def test_rename_delete_element(self, tmp_path):
         repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
         try:
@@ -273,6 +313,42 @@ class TestElementsAndConnections:
             repo.upsert_connection(a.id, b.id, "朋友", 1.0)
             repo.upsert_connection(c.id, a.id, "亲戚", 1.0)
             assert repo.neighbor_elements({a.id}) == {b.id, c.id}
+        finally:
+            repo.close()
+
+    def test_list_connections_empty_scope_keeps_orphan_edges(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            a = repo.get_or_create_element("g1", "阿", "person", 1.0)
+            b = repo.get_or_create_element("g1", "彪", "person", 1.0)
+            repo.upsert_connection(a.id, b.id, "朋友", 1.0)
+            repo._execute(
+                "INSERT INTO connections "
+                "(from_element, to_element, relation, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                ("missing_from", "missing_to", "孤立", 2.0),
+            )
+            from_id, to_id = repo_mod.MemoryRepository.canonical_edge(a.id, b.id)
+
+            all_conns = repo.list_connections("")
+            assert {
+                (
+                    c["from_element"],
+                    c["to_element"],
+                    c["relation"],
+                    c["updated_at"],
+                )
+                for c in all_conns
+            } == {
+                (from_id, to_id, "朋友", 1.0),
+                ("missing_from", "missing_to", "孤立", 2.0),
+            }
+            scoped = repo.list_connections("g1")
+            assert len(scoped) == 1
+            assert scoped[0]["from_element"] == from_id
+            assert scoped[0]["to_element"] == to_id
+            assert scoped[0]["relation"] == "朋友"
+            assert scoped[0]["updated_at"] == 1.0
         finally:
             repo.close()
 
@@ -400,6 +476,48 @@ class TestSessions:
         finally:
             repo.close()
 
+    def test_list_sessions_status_and_limit_order(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            now = time.time()
+            repo.upsert_session(Session(id="a", scope_id="s1", status="completed",
+                                        created_at=now, updated_at=now + 1))
+            repo.upsert_session(Session(id="b", scope_id="s1", status="ongoing",
+                                        created_at=now, updated_at=now + 3))
+            repo.upsert_session(Session(id="c", scope_id="s1", status="completed",
+                                        created_at=now, updated_at=now + 2))
+            repo.upsert_session(Session(id="d", scope_id="s2", status="completed",
+                                        created_at=now, updated_at=now + 4))
+            assert [s.id for s in repo.list_sessions("s1")] == ["b", "c", "a"]
+            assert [
+                s.id for s in repo.list_sessions("s1", status="completed")
+            ] == ["c", "a"]
+            assert [
+                s.id for s in repo.list_sessions("s1", status="completed", limit=1)
+            ] == ["c"]
+            assert [s.id for s in repo.list_sessions("s1", limit=2)] == ["b", "c"]
+        finally:
+            repo.close()
+
+    def test_bad_keywords_json_falls_back_to_empty_list(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            now = time.time()
+            repo.upsert_session(Session(id="s_1", scope_id="s1", topic="t",
+                                        keywords=["正常"], created_at=now, updated_at=now))
+            repo._execute(
+                "UPDATE sessions SET keywords = ? WHERE id = ?", ("{bad", "s_1")
+            )
+            assert repo.get_session("s_1").keywords == []
+            assert repo.list_sessions("s1")[0].keywords == []
+            repo._execute(
+                "UPDATE sessions SET keywords = ? WHERE id = ?", ("{}", "s_1")
+            )
+            assert repo.get_session("s_1").keywords == []
+            assert repo.list_sessions("s1")[0].keywords == []
+        finally:
+            repo.close()
+
 
 class TestRawBuffer:
     def test_append_list_trim_clear(self, tmp_path):
@@ -513,3 +631,14 @@ class TestMetaAndStats:
             assert repo.stats()["memories"] == 3
         finally:
             repo.close()
+
+
+def test_get_element_by_name_is_scoped(tmp_path):
+    repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+    try:
+        elem = repo.get_or_create_element("s1", "张三", "person", 1.0)
+        assert repo.get_element_by_name("s1", "张三").id == elem.id
+        assert repo.get_element_by_name("s2", "张三") is None
+        assert repo.get_element_by_name("s1", "不存在") is None
+    finally:
+        repo.close()

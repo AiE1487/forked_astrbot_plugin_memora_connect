@@ -8,6 +8,7 @@ on_llm_request 注入、terminate 清理。
 import asyncio
 import inspect
 import json
+import logging
 import re
 import sys
 import time
@@ -18,7 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from conftest import load_plugin_modules  # noqa: E402
+from conftest import load_plugin_modules
 
 mods = load_plugin_modules(["main"])
 main_mod = mods["memora.main"]
@@ -182,7 +183,6 @@ def _build(tmp_path, reply="ok", context=None, **cfg_overrides):
     star_mod = sys.modules["astrbot.api.star"]
     star_mod.StarTools.get_data_dir = staticmethod(lambda: tmp_path)
     cfg = {
-        "enable_memory_system": True,
         "enable_group_isolation": True,
         "topic_message_threshold": 2,
         "formation_idle_flush_seconds": 60,
@@ -420,8 +420,47 @@ def test_llm_request_injection(tmp_path):
             texts = [getattr(p, "text", "") for p in req.extra_user_content_parts]
             assert any("【相关记忆】" in t for t in texts)
             assert any("老王" in t and "靠谱" in t for t in texts)
+            # 注入块只标记为临时，不往 TextPart 上附加属性（真实宿主里它是 pydantic 模型）
+            assert set(vars(req.extra_user_content_parts[0])) == {"type", "text"}
 
             # 不重复注入
+            await plugin.on_llm_request(FakeEvent("老王是谁", group_id="g1", at=True), req)
+            assert len(req.extra_user_content_parts) == 1
+        finally:
+            await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_stub_text_part_rejects_unknown_attributes():
+    """测试桩必须与真实 TextPart 一致：未声明的属性写入会抛 ValueError。"""
+    part = main_mod.TextPart(text="x").mark_as_temp()
+    with pytest.raises(ValueError):
+        part._memora_injected = True
+
+
+def test_llm_request_dedup_without_memory_marker(tmp_path):
+    """自定义注入模板删掉 {memories} 甚至不含任何占位符时，同一请求也不重复注入。"""
+    async def run():
+        # 只有印象块：注入文本里没有【相关记忆】，靠【人物印象】标题去重
+        plugin, _ = _build(tmp_path, memory_injection_prompt="参考印象：\n{impressions}")
+        try:
+            plugin.repo.upsert_impression("g1", "老王", 0.7, "靠谱", time.time())
+            req = FakeReq()
+            await plugin.on_llm_request(FakeEvent("老王是谁", group_id="g1", at=True), req)
+            first = getattr(req.extra_user_content_parts[0], "text", "")
+            assert "靠谱" in first and "【相关记忆】" not in first
+            await plugin.on_llm_request(FakeEvent("老王是谁", group_id="g1", at=True), req)
+            assert len(req.extra_user_content_parts) == 1
+        finally:
+            await plugin.terminate()
+
+        # 纯文字模板（没有占位符也没有块标题）：靠全文相同去重
+        plugin, _ = _build(tmp_path, memory_injection_prompt="请自然地参考已有记忆")
+        try:
+            req = FakeReq()
+            await plugin.on_llm_request(FakeEvent("老王是谁", group_id="g1", at=True), req)
+            assert len(req.extra_user_content_parts) == 1
             await plugin.on_llm_request(FakeEvent("老王是谁", group_id="g1", at=True), req)
             assert len(req.extra_user_content_parts) == 1
         finally:
@@ -485,6 +524,9 @@ def test_memory_graph_yields_image_result(tmp_path, monkeypatch):
 def test_conf_schema_provider_selectors():
     schema_path = Path(__file__).resolve().parent.parent / "_conf_schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert "enable_memory_system" not in schema
+    assert "open_topic_retention_days" not in schema
+    assert "enable_group_isolation" in schema
     llm = schema["llm_provider"]
     emb = schema["embedding_provider"]
     assert llm["type"] == "string"
@@ -511,21 +553,21 @@ def test_resolve_chat_provider_explicit_id_and_legacy(tmp_path):
             explicit = FakeChatProvider("chat-explicit", reply="explicit")
             context.providers_by_id["chat-explicit"] = explicit
             plugin.cfg["llm_provider"] = "chat-explicit"
-            assert await plugin._resolve_chat_provider() is explicit
-            assert await plugin._ask_llm("hi") == "explicit"
+            assert await plugin.adapter.resolve_chat_provider() is explicit
+            assert await plugin.adapter.ask_llm("hi") == "explicit"
             assert explicit.last_prompt == "hi"
 
             # 命中但类型不是对话提供商：拒绝并回退默认对话模型
             context.providers_by_id["emb-id"] = FakeEmbeddingProvider("emb-id")
             plugin.cfg["llm_provider"] = "emb-id"
-            assert await plugin._resolve_chat_provider() is context.provider
+            assert await plugin.adapter.resolve_chat_provider() is context.provider
 
             # 旧值按 provider_config 实例 ID 匹配
             by_config_id = FakeChatProvider("real-id")
             context.providers_by_id.clear()
             context.all_providers = [by_config_id]
             plugin.cfg["llm_provider"] = "real-id"
-            assert await plugin._resolve_chat_provider() is by_config_id
+            assert await plugin.adapter.resolve_chat_provider() is by_config_id
 
             # 旧值按源 ID、适配器 type 等别名匹配
             by_source = FakeChatProvider(
@@ -538,7 +580,7 @@ def test_resolve_chat_provider_explicit_id_and_legacy(tmp_path):
             context.all_providers = [by_source]
             for raw in ("legacy-source", "openai_chat_completion"):
                 plugin.cfg["llm_provider"] = raw
-                assert await plugin._resolve_chat_provider() is by_source
+                assert await plugin.adapter.resolve_chat_provider() is by_source
 
             # 旧值按 provider / meta 字段匹配
             by_meta = FakeChatProvider(
@@ -549,7 +591,7 @@ def test_resolve_chat_provider_explicit_id_and_legacy(tmp_path):
             context.all_providers = [by_meta]
             for raw in ("custom-provider", "meta-model", "some_type"):
                 plugin.cfg["llm_provider"] = raw
-                assert await plugin._resolve_chat_provider() is by_meta
+                assert await plugin.adapter.resolve_chat_provider() is by_meta
 
             # 旧默认值 "openai" 宽松匹配 openai 系适配器
             old_default = FakeChatProvider(
@@ -560,7 +602,7 @@ def test_resolve_chat_provider_explicit_id_and_legacy(tmp_path):
             )
             context.all_providers = [old_default]
             plugin.cfg["llm_provider"] = "openai"
-            assert await plugin._resolve_chat_provider() is old_default
+            assert await plugin.adapter.resolve_chat_provider() is old_default
 
             # 旧值按可读取的显示名匹配
             named = FakeChatProvider("inst-c", config={"name": "我的对话模型"})
@@ -568,7 +610,7 @@ def test_resolve_chat_provider_explicit_id_and_legacy(tmp_path):
             context.all_providers = [named]
             for raw in ("我的对话模型", "显示名"):
                 plugin.cfg["llm_provider"] = raw
-                assert await plugin._resolve_chat_provider() is named
+                assert await plugin.adapter.resolve_chat_provider() is named
         finally:
             await plugin.terminate()
 
@@ -582,7 +624,7 @@ def test_resolve_embedding_provider_explicit_legacy_empty_and_type(tmp_path):
             emb = FakeEmbeddingProvider("emb-1")
             context.providers_by_id["emb-1"] = emb
             plugin.cfg["embedding_provider"] = "emb-1"
-            assert plugin._resolve_embedding_provider() is emb
+            assert plugin.adapter.resolve_embedding_provider() is emb
 
             legacy = FakeEmbeddingProvider(
                 "emb-legacy",
@@ -594,7 +636,7 @@ def test_resolve_embedding_provider_explicit_legacy_empty_and_type(tmp_path):
             context.embedding_providers = [legacy]
             for raw in ("embed-source", "openai_embedding"):
                 plugin.cfg["embedding_provider"] = raw
-                assert plugin._resolve_embedding_provider() is legacy
+                assert plugin.adapter.resolve_embedding_provider() is legacy
 
             # AstrBot 嵌入适配器把模型名放在 provider_config["embedding_model"]，
             # meta().model 为空，旧配置按模型名也要能匹配
@@ -605,7 +647,7 @@ def test_resolve_embedding_provider_explicit_legacy_empty_and_type(tmp_path):
             )
             context.embedding_providers = [by_config_model]
             plugin.cfg["embedding_provider"] = "text-embedding-3-small"
-            assert plugin._resolve_embedding_provider() is by_config_model
+            assert plugin.adapter.resolve_embedding_provider() is by_config_model
 
             by_instance_model = FakeEmbeddingProvider(
                 "emb-instance-model",
@@ -614,24 +656,24 @@ def test_resolve_embedding_provider_explicit_legacy_empty_and_type(tmp_path):
             by_instance_model.model = "gemini-embedding-001"
             context.embedding_providers = [by_instance_model]
             plugin.cfg["embedding_provider"] = "gemini-embedding-001"
-            assert plugin._resolve_embedding_provider() is by_instance_model
+            assert plugin.adapter.resolve_embedding_provider() is by_instance_model
 
             first = FakeEmbeddingProvider("first")
             second = FakeEmbeddingProvider("second")
             context.embedding_providers = [first, second]
             plugin.cfg["embedding_provider"] = ""
-            assert plugin._resolve_embedding_provider() is first
+            assert plugin.adapter.resolve_embedding_provider() is first
 
             context.embedding_providers = []
-            assert plugin._resolve_embedding_provider() is None
+            assert plugin.adapter.resolve_embedding_provider() is None
 
             # 误选对话提供商：拒绝且不调用 text_chat，也不回退到其它嵌入提供商
             chat = FakeChatProvider("chat-1")
             context.providers_by_id["chat-1"] = chat
             context.embedding_providers = [first]
             plugin.cfg["embedding_provider"] = "chat-1"
-            assert plugin._resolve_embedding_provider() is None
-            assert await plugin._get_embedding("你好") == []
+            assert plugin.adapter.resolve_embedding_provider() is None
+            assert await plugin.adapter.get_embedding("你好") == []
             assert chat.text_chat_calls == 0
             assert first.get_embedding_calls == []
         finally:
@@ -647,7 +689,7 @@ def test_resolve_chat_provider_empty_async_and_umo(tmp_path):
         try:
             plugin.cfg["llm_provider"] = ""
             assert (
-                await plugin._resolve_chat_provider(umo="g1:u2")
+                await plugin.adapter.resolve_chat_provider(umo="g1:u2")
                 is async_context.async_provider
             )
             assert async_context.async_umo_calls == ["g1:u2"]
@@ -660,10 +702,10 @@ def test_resolve_chat_provider_empty_async_and_umo(tmp_path):
         plugin, _ = _build(tmp_path / "b", context=sync_context)
         try:
             plugin.cfg["llm_provider"] = ""
-            assert await plugin._resolve_chat_provider("group:u1") is sync_context.provider
+            assert await plugin.adapter.resolve_chat_provider("group:u1") is sync_context.provider
             assert sync_context.using_provider_calls == ["group:u1"]
             plugin.cfg["llm_provider"] = "missing-provider"
-            assert await plugin._resolve_chat_provider(umo="g2:u3") is sync_context.provider
+            assert await plugin.adapter.resolve_chat_provider(umo="g2:u3") is sync_context.provider
             assert sync_context.using_provider_calls[-1] == "g2:u3"
         finally:
             await plugin.terminate()
@@ -691,7 +733,7 @@ def test_get_embedding_only_calls_get_embedding_and_validates(tmp_path):
 
             context.providers_by_id["alias-provider"] = AliasProvider()
             plugin.cfg["embedding_provider"] = "alias-provider"
-            assert await plugin._get_embedding("文本") == [0.1, 0.2]
+            assert await plugin.adapter.get_embedding("文本") == [0.1, 0.2]
             assert calls == {"embeddings": 0, "get_embedding": 1}
 
             batch_calls = 0
@@ -707,7 +749,7 @@ def test_get_embedding_only_calls_get_embedding_and_validates(tmp_path):
 
             context.providers_by_id["batch-provider"] = BatchOnlyProvider()
             plugin.cfg["embedding_provider"] = "batch-provider"
-            assert await plugin._get_embedding("文本") == []
+            assert await plugin.adapter.get_embedding("文本") == []
             assert batch_calls == 0
 
             class NestedProvider:
@@ -719,7 +761,7 @@ def test_get_embedding_only_calls_get_embedding_and_validates(tmp_path):
 
             context.providers_by_id["nested-provider"] = NestedProvider()
             plugin.cfg["embedding_provider"] = "nested-provider"
-            assert await plugin._get_embedding("文本") == []
+            assert await plugin.adapter.get_embedding("文本") == []
 
             class BoolProvider:
                 def __init__(self):
@@ -730,7 +772,7 @@ def test_get_embedding_only_calls_get_embedding_and_validates(tmp_path):
 
             context.providers_by_id["bool-provider"] = BoolProvider()
             plugin.cfg["embedding_provider"] = "bool-provider"
-            assert await plugin._get_embedding("文本") == []
+            assert await plugin.adapter.get_embedding("文本") == []
 
             class IntProvider:
                 def __init__(self):
@@ -741,7 +783,7 @@ def test_get_embedding_only_calls_get_embedding_and_validates(tmp_path):
 
             context.providers_by_id["int-provider"] = IntProvider()
             plugin.cfg["embedding_provider"] = "int-provider"
-            assert await plugin._get_embedding("文本") == [1.0, 2.0]
+            assert await plugin.adapter.get_embedding("文本") == [1.0, 2.0]
 
             class ErrorProvider:
                 def __init__(self):
@@ -752,7 +794,7 @@ def test_get_embedding_only_calls_get_embedding_and_validates(tmp_path):
 
             context.providers_by_id["error-provider"] = ErrorProvider()
             plugin.cfg["embedding_provider"] = "error-provider"
-            assert await plugin._get_embedding("文本") == []
+            assert await plugin.adapter.get_embedding("文本") == []
         finally:
             await plugin.terminate()
 
@@ -768,20 +810,37 @@ def test_invalid_provider_fallbacks(tmp_path):
             context.providers_by_id["emb-only"] = emb_only
             plugin.cfg["llm_provider"] = "missing-llm"
             plugin.cfg["embedding_provider"] = "missing-embedding"
-            assert await plugin._resolve_chat_provider() is None
+            assert await plugin.adapter.resolve_chat_provider() is None
             with pytest.raises(RuntimeError):
-                await plugin._ask_llm("hi")
+                await plugin.adapter.ask_llm("hi")
 
             chat = FakeChatProvider("chat-only")
             context.providers_by_id["chat-only"] = chat
             context.all_providers = [chat]
             plugin.cfg["llm_provider"] = "emb-only"
-            assert await plugin._resolve_chat_provider() is None
+            assert await plugin.adapter.resolve_chat_provider() is None
 
             context.embedding_providers = []
-            assert plugin._resolve_embedding_provider() is None
-            assert await plugin._get_embedding("hi") == []
+            assert plugin.adapter.resolve_embedding_provider() is None
+            assert await plugin.adapter.get_embedding("hi") == []
             assert chat.text_chat_calls == 0
+        finally:
+            await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_adapter_minimal_config_uses_get_defaults(tmp_path):
+    async def run():
+        star_mod = sys.modules["astrbot.api.star"]
+        star_mod.StarTools.get_data_dir = staticmethod(lambda: tmp_path)
+        context = FakeContext()
+        plugin = MemoraConnectPlugin(context, {})
+        try:
+            plugin.cfg["llm_provider"] = "missing-provider"
+            assert await plugin.adapter.resolve_chat_provider() is context.provider
+            assert await plugin.adapter.get_embedding("文本") == []
+            assert await plugin.adapter.persona_text() == "傲娇猫娘"
         finally:
             await plugin.terminate()
 
@@ -794,10 +853,10 @@ def test_persona_text_awaits_and_reads_prompt(tmp_path):
     async def run():
         plugin, context = _build(tmp_path, reply=reply, topic_message_threshold=1)
         try:
-            assert await plugin._persona_text() == "傲娇猫娘"
+            assert await plugin.adapter.persona_text() == "傲娇猫娘"
             assert context.persona_manager.calls == 1
             plugin.cfg["enable_persona_injection_in_memory_generation"] = False
-            assert await plugin._persona_text() == ""
+            assert await plugin.adapter.persona_text() == ""
             plugin.cfg["enable_persona_injection_in_memory_generation"] = True
 
             await plugin.on_message(FakeEvent("聊聊火锅", group_id="g1"))
@@ -832,29 +891,24 @@ def test_recall_displays_full_id_and_delete_succeeds(tmp_path):
     asyncio.run(run())
 
 
-def test_llm_tools_disabled_by_master_switch(tmp_path):
+def test_tools_and_commands_available_with_legacy_switch_false(tmp_path):
     async def run():
         plugin, _ = _build(tmp_path, enable_memory_system=False)
         try:
             ev = FakeEvent("测试消息", group_id="g1")
-            results = [
-                await plugin.create_memory_tool(ev, "禁用状态下写入"),
-                await plugin.recall_memory_tool(ev, "关键词"),
-                await plugin.delete_memory_tool(ev, "mem_missing"),
-                await plugin.adjust_impression_tool(ev, "李四", "0.1", "原因"),
-                await plugin.record_impression_tool(ev, "李四", "内向", "0.8"),
-            ]
-            assert all("记忆系统已禁用。" in str(r) for r in results)
-            assert plugin.repo.list_memories("g1") == []
-            assert plugin.repo.get_impression("g1", "李四") is None
-
-            plugin.cfg["enable_memory_system"] = True
-            created = await plugin.create_memory_tool(ev, "启用后写入")
+            created = await plugin.create_memory_tool(ev, "旧配置残留关闭时写入")
             assert "记忆创建成功" in created
             recorded = await plugin.record_impression_tool(ev, "李四", "外向", "0.8")
             assert "记录印象成功" in recorded
+            recalled = await plugin.recall_memory_tool(ev, "旧配置")
+            assert "记忆召回结果" in recalled
+            status = await _collect_plain(plugin.memory_status(ev))
+            assert "记忆系统状态" in status
+            assert "已禁用" not in status
             assert len(plugin.repo.list_memories("g1")) == 1
             assert plugin.repo.get_impression("g1", "李四") is not None
+            assert await plugin.create_memory_tool(ev, "") == "创建记忆失败：内容为空"
+            assert await plugin.recall_memory_tool(ev, "") == "没有相关记忆"
         finally:
             await plugin.terminate()
 
@@ -887,6 +941,48 @@ def test_record_impression_api_keeps_details_and_person(tmp_path):
             imp2 = plugin.repo.get_impression("g1", "李四")
             assert abs(imp2.score - 0.7) < 1e-9
             assert imp2.summary == "内向"
+        finally:
+            await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_record_impression_tool_details_score_and_person(tmp_path):
+    async def run():
+        plugin, _ = _build(tmp_path)
+        try:
+            ev = FakeEvent("测试", group_id="g1")
+            res = await plugin.record_impression_tool(
+                ev, "李四", "外向", details="喜欢热闹"
+            )
+            assert res == "记录印象成功，李四 的好感度为 0.50"
+            imp = plugin.repo.get_impression("g1", "李四")
+            assert imp.summary == "外向（喜欢热闹）"
+            assert abs(imp.score - 0.5) < 1e-9
+            elems = plugin.repo.list_elements("g1")
+            assert any(e.name == "李四" and e.category == "person" for e in elems)
+
+            res = await plugin.record_impression_tool(ev, "李四", "很外向", "0.8")
+            assert res == "记录印象成功，李四 的好感度为 0.80"
+            for empty_score in (None, "", "abc"):
+                res = await plugin.record_impression_tool(
+                    ev, "李四", "稳定外向", empty_score, "新细节"
+                )
+                assert res == "记录印象成功，李四 的好感度为 0.80"
+                imp = plugin.repo.get_impression("g1", "李四")
+                assert imp.summary == "稳定外向（新细节）"
+                assert abs(imp.score - 0.8) < 1e-9
+
+            res = await plugin.record_impression_tool(ev, "李四", "上限", "2")
+            assert res == "记录印象成功，李四 的好感度为 1.00"
+            assert (
+                await plugin.record_impression_tool(ev, "  ", "x")
+                == "记录印象失败：参数不完整"
+            )
+            assert (
+                await plugin.record_impression_tool(ev, "张三", " ")
+                == "记录印象失败：参数不完整"
+            )
         finally:
             await plugin.terminate()
 
@@ -1332,6 +1428,192 @@ def test_flush_empty_scope_and_inflight_race(tmp_path):
             await _drain(plugin)
             assert context.provider.call_count == 1
             assert "g1" not in plugin._inflight_scopes
+        finally:
+            await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_conf_schema_prompt_templates():
+    schema_path = Path(__file__).resolve().parent.parent / "_conf_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    generation = schema["memory_generation_prompt"]
+    injection = schema["memory_injection_prompt"]
+    assert generation["type"] == "text"
+    assert generation["default"] == ""
+    assert injection["type"] == "text"
+    assert injection["default"] == ""
+    for name in (
+        "{persona}",
+        "{known_elements}",
+        "{active_sessions}",
+        "{completed_summaries}",
+        "{messages}",
+    ):
+        assert name in generation["hint"]
+    assert "默认模板" in generation["hint"]
+    for name in (
+        "{impressions}",
+        "{current_topics}",
+        "{open_questions}",
+        "{memories}",
+    ):
+        assert name in injection["hint"]
+    assert "默认模板" in injection["hint"]
+
+
+def test_generation_prompt_custom_reaches_llm(tmp_path):
+    reply = json.dumps({"sessions": []}, ensure_ascii=False)
+
+    async def run():
+        plugin, context = _build(
+            tmp_path,
+            reply=reply,
+            memory_generation_prompt="CUSTOM-GEN\n{messages}",
+        )
+        try:
+            plugin.repo.append_raw("g1", "测试消息", "u1", "张三", time.time())
+            await plugin.formation.flush_scope("g1", time.time())
+            prompt = context.provider.last_prompt
+            assert prompt is not None
+            assert prompt.startswith("CUSTOM-GEN")
+            assert "[1] 张三(u1): 测试消息" in prompt
+            assert "JSON 格式" in prompt
+            assert "max_session_rounds" in prompt
+        finally:
+            await plugin.terminate()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "bad_template",
+    [
+        "缺少消息占位符\n{persona}",
+        "含未知占位符\n{unknown}\n{messages}",
+    ],
+)
+def test_generation_prompt_invalid_falls_back_with_warning(
+    tmp_path, caplog, bad_template
+):
+    reply = json.dumps({"sessions": []}, ensure_ascii=False)
+
+    async def run():
+        with caplog.at_level(logging.WARNING, logger="tests.astrbot"):
+            plugin, context = _build(
+                tmp_path,
+                reply=reply,
+                memory_generation_prompt=bad_template,
+            )
+            try:
+                plugin.repo.append_raw("g1", "测试消息", "u1", "张三", time.time())
+                await plugin.formation.flush_scope("g1", time.time())
+                prompt = context.provider.last_prompt
+                assert prompt is not None
+                assert prompt.startswith("你是记忆整理模块。")
+            finally:
+                await plugin.terminate()
+
+    asyncio.run(run())
+    assert any(
+        "memory_generation_prompt" in rec.getMessage()
+        and "回退内置默认模板" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_injection_prompt_custom_reaches_request(tmp_path):
+    async def run_custom():
+        plugin, _ = _build(
+            tmp_path,
+            memory_injection_prompt="注入前缀\n{memories}",
+        )
+        try:
+            now = time.time()
+            plugin.repo.upsert_memory(
+                Memory(
+                    id="m1",
+                    scope_id="g1",
+                    content="火锅店聚餐",
+                    created_at=now,
+                    last_accessed=now,
+                )
+            )
+            req = FakeReq()
+            await plugin.on_llm_request(
+                FakeEvent("火锅店", group_id="g1", sender_name="张三"), req
+            )
+            assert len(req.extra_user_content_parts) == 1
+            text = req.extra_user_content_parts[0].text
+            assert "注入前缀" in text
+            assert "【相关记忆】" in text
+            assert "火锅店聚餐" in text
+            assert "【人物印象】" not in text
+        finally:
+            await plugin.terminate()
+
+    async def run_impressions_only():
+        root = tmp_path / "impressions"
+        root.mkdir()
+        plugin, _ = _build(root, memory_injection_prompt="{impressions}")
+        try:
+            plugin.repo.upsert_impression("g1", "小明", 0.8, "靠谱", time.time())
+            req = FakeReq()
+            await plugin.on_llm_request(
+                FakeEvent("火锅店", group_id="g1", sender_name="张三"), req
+            )
+            assert len(req.extra_user_content_parts) == 1
+            text = req.extra_user_content_parts[0].text
+            assert "【人物印象】" in text
+            assert "【相关记忆】" not in text
+        finally:
+            await plugin.terminate()
+
+    asyncio.run(run_custom())
+    asyncio.run(run_impressions_only())
+
+
+def test_injection_prompt_invalid_falls_back_with_warning(tmp_path, caplog):
+    async def run():
+        with caplog.at_level(logging.WARNING, logger="tests.astrbot"):
+            plugin, _ = _build(tmp_path, memory_injection_prompt="{bad}")
+            try:
+                plugin.repo.upsert_impression(
+                    "g1", "小明", 0.8, "靠谱", time.time()
+                )
+                req = FakeReq()
+                await plugin.on_llm_request(
+                    FakeEvent("火锅店", group_id="g1", sender_name="张三"), req
+                )
+                assert len(req.extra_user_content_parts) == 1
+                text = req.extra_user_content_parts[0].text
+                assert "【人物印象】" in text
+            finally:
+                await plugin.terminate()
+
+    asyncio.run(run())
+    assert any(
+        "memory_injection_prompt" in rec.getMessage()
+        and "回退内置默认模板" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_custom_injection_without_memories_dedupes_same_request(tmp_path):
+    async def run():
+        plugin, _ = _build(tmp_path, memory_injection_prompt="{impressions}")
+        try:
+            plugin.repo.upsert_impression(
+                "g1", "小明", 0.8, "靠谱", time.time()
+            )
+            ev = FakeEvent("火锅店", group_id="g1", sender_name="张三")
+            req = FakeReq()
+            await plugin.on_llm_request(ev, req)
+            await plugin.on_llm_request(ev, req)
+            assert len(req.extra_user_content_parts) == 1
+            text = req.extra_user_content_parts[0].text
+            assert "【人物印象】" in text
+            assert "【相关记忆】" not in text
         finally:
             await plugin.terminate()
 

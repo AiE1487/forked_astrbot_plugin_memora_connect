@@ -27,9 +27,9 @@ except ImportError:  # pragma: no cover - AstrBot 运行时一定有 quart
     jsonify = None
     request = None
 
-from ..domain.models import CATEGORIES, Memory
-from ..domain.models import score_verbal
-from ..memory.visualization import prepare_graph_data
+from ..application.recall import keyword_search_ids
+from ..application.visualization import prepare_graph_data
+from ..domain.models import CATEGORIES, Memory, score_verbal
 from ..storage.repository import MemoryRepository, new_id
 
 PLUGIN_NAME = "astrbot_plugin_memora_connect"
@@ -61,7 +61,7 @@ class MemoryWebAPI:
     因此 PUT/DELETE 操作统一改写为 POST，动作编码进路径（如 memories/update）。
     """
 
-    def __init__(self, repo: MemoryRepository, context: "Context") -> None:
+    def __init__(self, repo: MemoryRepository, context: Context) -> None:
         self.repo = repo
         self.context = context
 
@@ -98,7 +98,6 @@ class MemoryWebAPI:
     async def api_status(self):
         return jsonify(
             {
-                "memory_enabled": True,
                 "db_path": self.repo.db_path,
                 "web_enabled": True,
             }
@@ -118,7 +117,7 @@ class MemoryWebAPI:
             if data.get("error"):
                 return jsonify({"error": data["error"]}), 400
             return jsonify(data)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.error(f"获取图数据失败: {e}")
             return jsonify({"error": str(e)}), 500
 
@@ -160,9 +159,6 @@ class MemoryWebAPI:
             return jsonify({"error": "name required"}), 400
         if new_name == elem.name:
             return jsonify({"ok": True})
-        for other in self.repo.list_elements(elem.scope_id):
-            if other.name == new_name and other.id != elem.id:
-                return jsonify({"error": "name exists"}), 409
         try:
             renamed = self.repo.rename_element(element_id, new_name)
         except sqlite3.IntegrityError:
@@ -217,22 +213,7 @@ class MemoryWebAPI:
             else:
                 mems = []
         elif q:
-            ids: list[str] = []
-            from ..domain.scoring import extract_terms, fts_match_clause, short_terms
-
-            if self.repo.fts_enabled:
-                clause = fts_match_clause(q)
-                if clause:
-                    ids.extend(self.repo.ids_from_fts(clause, scope))
-                like_terms = short_terms(q)
-            else:
-                like_terms = extract_terms(q)
-            for term in like_terms:
-                ids.extend(
-                    m.id for m in self.repo.search_memories_by_like(scope, term, limit=20)
-                )
-            seen: set[str] = set()
-            ids = [i for i in ids if not (i in seen or seen.add(i))][:50]
+            ids, _ = keyword_search_ids(self.repo, scope, q, like_limit=20)
             mems = self.repo.get_memories_by_ids(ids)
         else:
             mems = self.repo.list_memories(scope, limit=200)
@@ -252,11 +233,7 @@ class MemoryWebAPI:
                     "%Y-%m-%d %H:%M", time.localtime(imp.updated_at)
                 ),
             }
-        elem = None
-        for e in self.repo.list_elements(scope):
-            if e.name == person:
-                elem = e
-                break
+        elem = self.repo.get_element_by_name(scope, person)
         memories = []
         if elem is not None:
             for m in self.repo.get_element_memories(elem.id, limit=50, scope_id=scope):
@@ -404,10 +381,7 @@ class MemoryWebAPI:
         elem = self.repo.get_element(value)
         if elem is not None and elem.scope_id == scope:
             return elem
-        for other in self.repo.list_elements(scope):
-            if other.name == value:
-                return other
-        return None
+        return self.repo.get_element_by_name(scope, value)
 
     async def api_create_connection(self):
         body = await request.get_json()
@@ -507,5 +481,5 @@ class MemoryWebAPI:
         try:
             new_score = self.repo.adjust_impression(scope, person, delta, time.time())
             return jsonify({"score": new_score, "score_desc": score_verbal(new_score)})
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             return jsonify({"error": str(e)}), 400

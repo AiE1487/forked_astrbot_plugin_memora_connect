@@ -28,7 +28,7 @@ def map_scope(raw: str) -> str:
     raw = (raw or "").strip()
     if not raw:
         return "default"
-    if raw.startswith("pm:") or raw.startswith("private:"):
+    if raw.startswith(("pm:", "private:")):
         return f"u:{raw.split(':', 1)[1]}"
     return raw.lstrip("_")
 
@@ -212,20 +212,16 @@ def _load_old_memories(conn, tables, scope_source, repo: MemoryRepository, now,
         )
         if is_impression:
             subject = ""
-            for elem_id, role in links:
-                if role != "subject":
-                    continue
-                elem = repo.get_element(elem_id)
-                if elem:
-                    subject = elem.name
-                    break
-            if not subject:
+            for wanted in ("subject", "impression"):
                 for elem_id, role in links:
-                    if role == "impression":
-                        elem = repo.get_element(elem_id)
-                        if elem:
-                            subject = elem.name
-                            break
+                    if role != wanted:
+                        continue
+                    elem = repo.get_element(elem_id)
+                    if elem:
+                        subject = elem.name
+                        break
+                if subject:
+                    break
             if not subject and participants:
                 subject = participants[0]
             if subject:

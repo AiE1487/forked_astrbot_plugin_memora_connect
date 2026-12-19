@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import logging
 
+from ..domain.models import Memory, score_verbal
+from ..domain.prompts import DEFAULT_INJECTION_TEMPLATE, build_injection_text
 from ..domain.scoring import (
     RecallCandidate,
-    build_injection_text,
     extract_terms,
     find_mentioned_elements,
     fts_match_clause,
@@ -28,6 +29,40 @@ _GRAPH_NEIGHBOR_SCORE = 0.5
 _EMBED_SCAN_LIMIT = 1000
 
 
+def keyword_search_ids(
+    repo: MemoryRepository,
+    scope_id: str,
+    query: str,
+    *,
+    like_limit: int = 50,
+) -> tuple[list[str], list[str]]:
+    """关键词检索命中的记忆 id 列表与打分 terms。
+
+    FTS 启用时先取 FTS 命中，短词走 LIKE 兜底，terms 为 FTS gram 与短词拼接；
+    FTS 不可用时全部走 LIKE，terms 为 extract_terms 结果。
+    LIKE 结果为逐 term 追加，按首次出现去重并截断 50 条后返回 (ids, terms)；
+    query 无有效 term 时返回 ([], [])。
+    """
+    ids: list[str] = []
+    if repo.fts_enabled:
+        clause = fts_match_clause(query)
+        ids = list(repo.ids_from_fts(clause, scope_id)) if clause else []
+        like_terms = short_terms(query)
+        # 打分与检索用同一组 gram term，确保 FTS 命中的候选得分有效
+        terms = fts_terms(query) + like_terms
+    else:
+        # 无 FTS5 trigram：所有长度 term 都走 LIKE 降级
+        like_terms = extract_terms(query)
+        terms = like_terms
+    for term in like_terms:
+        ids.extend(
+            m.id for m in repo.search_memories_by_like(scope_id, term, limit=like_limit)
+        )
+    seen: set[str] = set()
+    unique = [i for i in ids if not (i in seen or seen.add(i))][:50]
+    return unique, terms
+
+
 class RecallService:
     def __init__(
         self,
@@ -39,6 +74,7 @@ class RecallService:
         half_life_hours: float = 72.0,
         enable_embedding: bool = False,
         embed_fn=None,
+        injection_template: str = "",
     ) -> None:
         self.repo = repo
         self.weights = {
@@ -51,6 +87,7 @@ class RecallService:
         self.half_life_hours = max(1.0, float(half_life_hours))
         self.enable_embedding = bool(enable_embedding) and embed_fn is not None
         self.embed_fn = embed_fn
+        self.injection_template = injection_template or DEFAULT_INJECTION_TEMPLATE
 
     async def recall(self, scope_id: str, query: str, now: float) -> list:
         query = (query or "").strip()
@@ -72,33 +109,26 @@ class RecallService:
 
     def _collect_keyword(self, scope_id: str, query: str,
                          candidates: dict[str, RecallCandidate]) -> None:
-        ids: list[str] = []
-        if self.repo.fts_enabled:
-            clause = fts_match_clause(query)
-            if clause:
-                ids.extend(self.repo.ids_from_fts(clause, scope_id))
-            like_terms = short_terms(query)
-            # 打分与检索用同一组 gram term，确保 FTS 命中的候选得分有效
-            terms = fts_terms(query) + like_terms
-        else:
-            # 无 FTS5 trigram：所有长度 term 都走 LIKE 降级
-            like_terms = extract_terms(query)
-            terms = like_terms
-        for term in like_terms:
-            ids.extend(m.id for m in self.repo.search_memories_by_like(scope_id, term))
+        ids, terms = keyword_search_ids(self.repo, scope_id, query)
         if not ids:
             return
-        seen: set[str] = set()
-        unique_ids = [i for i in ids if not (i in seen or seen.add(i))][:50]
-        for memory in self.repo.get_memories_by_ids(unique_ids):
+        for memory in self.repo.get_memories_by_ids(ids):
             score = kw_overlap(terms, f"{memory.content} {memory.details}")
             if score <= 0.0:
                 continue
-            cand = candidates.get(memory.id)
-            if cand is None:
-                cand = RecallCandidate(memory=memory)
-                candidates[memory.id] = cand
+            cand = self._candidate(candidates, memory)
             cand.kw_score = max(cand.kw_score, score)
+
+    @staticmethod
+    def _candidate(
+        candidates: dict[str, RecallCandidate], memory: Memory
+    ) -> RecallCandidate:
+        """取已有候选；不存在时创建并回填到 candidates 字典。"""
+        cand = candidates.get(memory.id)
+        if cand is None:
+            cand = RecallCandidate(memory=memory)
+            candidates[memory.id] = cand
+        return cand
 
     def _collect_graph(self, scope_id: str, query: str,
                        candidates: dict[str, RecallCandidate]) -> None:
@@ -114,26 +144,20 @@ class RecallService:
         neighbors = self.repo.neighbor_elements(seeds)
 
         scores: dict[str, float] = {}
-        for elem_id in seeds:
-            for memory in self.repo.get_element_memories(
-                elem_id, limit=20, scope_id=scope_id
-            ):
-                scores[memory.id] = max(scores.get(memory.id, 0.0), _GRAPH_DIRECT_SCORE)
-        for elem_id in neighbors:
-            for memory in self.repo.get_element_memories(
-                elem_id, limit=20, scope_id=scope_id
-            ):
-                scores[memory.id] = max(
-                    scores.get(memory.id, 0.0), _GRAPH_NEIGHBOR_SCORE
-                )
+        for elem_ids, value in (
+            (seeds, _GRAPH_DIRECT_SCORE),
+            (neighbors, _GRAPH_NEIGHBOR_SCORE),
+        ):
+            for elem_id in elem_ids:
+                for memory in self.repo.get_element_memories(
+                    elem_id, limit=20, scope_id=scope_id
+                ):
+                    scores[memory.id] = max(scores.get(memory.id, 0.0), value)
         if not scores:
             return
         memories = self.repo.get_memories_by_ids(list(scores))
         for memory in memories:
-            cand = candidates.get(memory.id)
-            if cand is None:
-                cand = RecallCandidate(memory=memory)
-                candidates[memory.id] = cand
+            cand = self._candidate(candidates, memory)
             cand.graph_score = max(cand.graph_score, scores[memory.id])
 
     async def _collect_embedding(self, scope_id: str, query: str,
@@ -170,18 +194,13 @@ class RecallService:
                 score = (cos + 1.0) / 2.0  # [-1,1] → [0,1]
                 if score <= 0.0:
                     continue
-                cand = candidates.get(memory.id)
-                if cand is None:
-                    cand = RecallCandidate(memory=memory)
-                    candidates[memory.id] = cand
+                cand = self._candidate(candidates, memory)
                 cand.emb_score = max(cand.emb_score, score)
         except Exception:
             logger.warning("语义召回失败，跳过 embedding 计算", exc_info=True)
 
     def impression_block(self, scope_id: str, top_n: int = 5) -> str:
         """【人物印象】块：name: summary (好感度: verbal)。"""
-        from ..domain.models import score_verbal
-
         imps = self.repo.list_impressions(scope_id)[:top_n]
         if not imps:
             return ""
@@ -210,4 +229,5 @@ class RecallService:
             "、".join(ongoing),
             "、".join(open_qs),
             sender_name,
+            template=self.injection_template,
         )

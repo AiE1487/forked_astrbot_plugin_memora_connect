@@ -9,14 +9,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from conftest import load_plugin_modules  # noqa: E402
+from conftest import load_plugin_modules
 
 mods = load_plugin_modules(
     [
         "storage.repository",
         "domain.models",
         "domain.scoring",
-        "memory.visualization",
+        "domain.prompts",
+        "application.visualization",
         "application.recall",
         "web.api",
     ]
@@ -24,7 +25,7 @@ mods = load_plugin_modules(
 api_mod = mods["memora.web.api"]
 repo_mod = mods["memora.storage.repository"]
 models = mods["memora.domain.models"]
-visualization = mods["memora.memory.visualization"]
+visualization = mods["memora.application.visualization"]
 recall_mod = mods["memora.application.recall"]
 
 
@@ -52,6 +53,17 @@ def _call_api(api, monkeypatch, method_name, *, args=None, body=None):
     monkeypatch.setattr(api_mod, "request", FakeRequest(args=args, json_body=body))
     monkeypatch.setattr(api_mod, "jsonify", _jsonify)
     return asyncio.run(getattr(api, method_name)())
+
+
+def test_status_payload_without_switch_flag(tmp_path, monkeypatch):
+    repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+    try:
+        api = api_mod.MemoryWebAPI(repo, context=None)
+        result = _call_api(api, monkeypatch, "api_status")
+        assert result == {"db_path": repo.db_path, "web_enabled": True}
+        assert "memory_enabled" not in result
+    finally:
+        repo.close()
 
 
 class TestMemoriesSearch:

@@ -97,11 +97,8 @@ CREATE INDEX IF NOT EXISTS idx_raw_messages_scope
 
 def _try_create_fts(conn: sqlite3.Connection) -> bool:
     """创建 FTS5 trigram 检索表；返回是否可用（缺失时仓储降级 LIKE）。"""
-    try:
-        conn.execute("SELECT 1 FROM memories_fts LIMIT 1")
+    if has_fts(conn):
         return True
-    except sqlite3.Error:
-        pass
     try:
         conn.execute(
             """

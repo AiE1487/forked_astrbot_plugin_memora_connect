@@ -13,21 +13,25 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from conftest import load_plugin_modules  # noqa: E402
+from conftest import load_plugin_modules
 
 mods = load_plugin_modules(
     [
         "storage.repository",
+        "domain.models",
+        "domain.prompts",
         "application.ingest",
         "application.formation",
         "application.recall",
-        "domain.models",
+        "application.visualization",
+        "web.api",
     ]
 )
 repo_mod = mods["memora.storage.repository"]
 ingest_mod = mods["memora.application.ingest"]
 formation_mod = mods["memora.application.formation"]
 recall_mod = mods["memora.application.recall"]
+api_mod = mods["memora.web.api"]
 models = mods["memora.domain.models"]
 
 
@@ -53,7 +57,7 @@ class TestIngest:
             assert ing.accept("s1", "一", "u1", "甲", ts=1.0) is False
             assert ing.accept("s1", "二", "u1", "甲", ts=2.0) is False
             assert ing.accept("s1", "三", "u1", "甲", ts=3.0) is True
-            assert ing.pending_count("s1") == 3
+            assert repo.count_raw("s1") == 3
             # 达到阈值后持续返回 True，由 main 的 in-flight 标记去重
             assert ing.accept("s1", "四", "u1", "甲", ts=4.0) is True
             assert ing.accept("s1", "五", "u1", "甲", ts=5.0) is True
@@ -891,6 +895,51 @@ class TestRecall:
             assert [c.memory.id for c in fused_short] == ["m1"]
             fused_ascii = asyncio.run(svc.recall("g1", "Python", now))
             assert [c.memory.id for c in fused_ascii] == ["m2"]
+        finally:
+            repo.close()
+
+    def test_keyword_search_ids_branches_and_web_recall_agree(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+        try:
+            now = time.time()
+            contents = {
+                "m1": "周末去火锅店聚餐",
+                "m2": "晚上看电影",
+                "m3": "火锅店旁边有电影院",
+            }
+            for mid, content in contents.items():
+                repo.upsert_memory(models.Memory(
+                    id=mid, scope_id="g1", content=content,
+                    created_at=now, last_accessed=now,
+                ))
+            query = "火锅店 电影"
+
+            repo.fts_enabled = True
+            ids_fts, terms_fts = recall_mod.keyword_search_ids(repo, "g1", query)
+            repo.fts_enabled = False
+            ids_like, terms_like = recall_mod.keyword_search_ids(repo, "g1", query)
+
+            assert terms_fts == ["火锅店", "电影"]
+            assert terms_like == ["火锅店", "电影"]
+            assert set(ids_fts) == set(ids_like) == {"m1", "m2", "m3"}
+
+            # recall 与 web 对同一查询命中 id 集合一致
+            svc = recall_mod.RecallService(
+                repo, weights={"kw": 1.0, "emb": 0.0, "graph": 0.0},
+                threshold=0.05, max_injected=10,
+            )
+            fused = asyncio.run(svc.recall("g1", query, now))
+            recall_ids = {c.memory.id for c in fused}
+
+            api = api_mod.MemoryWebAPI(repo, context=None)
+            monkeypatch.setattr(
+                api_mod, "request",
+                types.SimpleNamespace(args={"group_id": "g1", "q": query}),
+            )
+            monkeypatch.setattr(api_mod, "jsonify", lambda payload: payload)
+            payload = asyncio.run(api.api_memories())
+            web_ids = {m["id"] for m in payload["memories"]}
+            assert web_ids == recall_ids == {"m1", "m2", "m3"}
         finally:
             repo.close()
 

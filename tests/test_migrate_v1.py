@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from conftest import load_plugin_modules  # noqa: E402
+from conftest import load_plugin_modules
 
 mods = load_plugin_modules(
     ["storage.repository", "storage.migrate_v1", "application.recall", "domain.models"]

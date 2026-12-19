@@ -51,9 +51,6 @@ class IngestService:
         self._last_activity[scope_id] = now
         return self.repo.count_raw(scope_id) >= self.flush_threshold
 
-    def pending_count(self, scope_id: str) -> int:
-        return self.repo.count_raw(scope_id)
-
     def scopes_due_flush(self, now: float | None = None) -> list[str]:
         """沉默超时的 scope（有缓冲且距最后一条消息 ≥ idle_seconds）。
 

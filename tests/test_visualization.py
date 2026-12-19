@@ -14,11 +14,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from conftest import load_plugin_modules
 
 mods = load_plugin_modules(
-    ["storage.repository", "domain.models", "memory.visualization", "web.api"]
+    [
+        "storage.repository",
+        "domain.models",
+        "domain.prompts",
+        "domain.scoring",
+        "application.recall",
+        "application.visualization",
+        "web.api",
+    ]
 )
 repo_mod = mods["memora.storage.repository"]
 models = mods["memora.domain.models"]
-visualization = mods["memora.memory.visualization"]
+visualization = mods["memora.application.visualization"]
 api_mod = mods["memora.web.api"]
 
 

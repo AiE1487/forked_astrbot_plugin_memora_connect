@@ -77,8 +77,18 @@ def stub_astrbot() -> None:
     _module("astrbot.core.agent")
 
     class _StubTextPart:
+        """模拟 AstrBot 的 TextPart（pydantic 模型）：未声明的属性不可写，写入抛 ValueError。"""
+
+        _fields = frozenset({"type", "text"})
+
         def __init__(self, text: str = "", **kw):
+            self.type = kw.get("type", "text")
             self.text = text
+
+        def __setattr__(self, name, value):
+            if name not in self._fields:
+                raise ValueError(f'"TextPart" object has no field "{name}"')
+            object.__setattr__(self, name, value)
 
         def mark_as_temp(self):
             return self

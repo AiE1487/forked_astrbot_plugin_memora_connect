@@ -1,12 +1,11 @@
 """
 Memora Connect 插件主文件（薄装配层）。
 
-只做装配、事件门控、scope 解析与 AstrBot API 适配；
+只做装配、事件门控、scope 解析、指令/工具与 *_api 入口；AstrBot 适配在 astrbot_adapter.py。
 所有 @filter.* 处理器必须留在本模块（AstrBot 按模块绑定 handler）。
 """
 
 import asyncio
-import inspect
 import json
 import os
 import time
@@ -20,113 +19,30 @@ from astrbot.core.agent.message import TextPart
 from .application.formation import FormationService
 from .application.ingest import IngestService
 from .application.recall import RecallService
+from .application.visualization import generate_graph_image
+from .astrbot_adapter import AstrBotAdapter
 from .domain.models import CATEGORIES, Memory, score_verbal
-from .memory.visualization import generate_graph_image
+from .domain.prompts import (
+    validate_generation_template,
+    validate_injection_template,
+)
 from .storage.migrate_v1 import migrate_v1
 from .storage.repository import MemoryRepository, new_id
 from .web.api import MemoryWebAPI
 
 _COMMAND_PREFIXES = ("/", "!", "！")
+# 注入块的标题由插件固定生成（见 domain/prompts.py），任一出现即说明本请求已注入过。
+# TextPart 是 pydantic 模型，不能靠附加属性做标记。
+_INJECTION_MARKERS = ("【相关记忆】", "【人物印象】", "【当前话题】", "【待回应】")
 
 
-def _provider_config(provider) -> dict:
-    config = getattr(provider, "provider_config", None)
-    return config if isinstance(config, dict) else {}
-
-
-def _provider_meta(provider):
-    try:
-        meta = getattr(provider, "meta", None)
-        if callable(meta):
-            return meta()
-    except Exception:  # noqa: BLE001
-        return None
-    return meta
-
-
-def _meta_value(meta, key: str) -> str:
-    if meta is None:
-        return ""
-    try:
-        value = meta.get(key) if isinstance(meta, dict) else getattr(meta, key, None)
-    except Exception:  # noqa: BLE001
-        return ""
-    return "" if value is None else str(value)
-
-
-def _legacy_provider_aliases(provider) -> set[str]:
-    config = _provider_config(provider)
-    meta = _provider_meta(provider)
-    try:
-        provider_id = getattr(provider, "id", None)
-        provider_name = getattr(provider, "name", None)
-        provider_model = getattr(provider, "model", None)
-        if callable(provider_model):
-            provider_model = provider_model()
-    except Exception:  # noqa: BLE001
-        provider_id = provider_name = provider_model = None
-    if not provider_model:
-        try:
-            get_model = getattr(provider, "get_model", None)
-            provider_model = get_model() if callable(get_model) else None
-        except Exception:  # noqa: BLE001
-            provider_model = None
-    values = [
-        config.get("id"),
-        config.get("type"),
-        config.get("provider_source_id"),
-        config.get("provider"),
-        config.get("model"),
-        config.get("embedding_model"),
-        config.get("name"),
-        provider_id,
-        provider_name,
-        provider_model,
-        _meta_value(meta, "id"),
-        _meta_value(meta, "model"),
-        _meta_value(meta, "type"),
-        _meta_value(meta, "name"),
-    ]
-    return {
-        str(value).strip().lower()
-        for value in values
-        if value is not None and str(value).strip()
-    }
-
-
-def _find_legacy_provider(raw: str, candidates):
-    target = str(raw or "").strip().lower()
-    if not target:
-        return None
-    providers = list(candidates or [])
-    for provider in providers:
-        provider_id = str(_provider_config(provider).get("id") or "").strip().lower()
-        if provider_id and provider_id == target:
-            return provider
-    for provider in providers:
-        if target in _legacy_provider_aliases(provider):
-            return provider
-    if target == "openai":
-        for provider in providers:
-            config = _provider_config(provider)
-            meta_type = _meta_value(_provider_meta(provider), "type").strip().lower()
-            adapter_type = str(config.get("type") or "").strip().lower()
-            provider_field = str(config.get("provider") or "").strip().lower()
-            if (
-                meta_type.startswith("openai")
-                or adapter_type.startswith("openai")
-                or provider_field == "openai"
-            ):
-                return provider
-    return None
-
-
-def _is_chat_provider(provider) -> bool:
-    return provider is not None and callable(getattr(provider, "text_chat", None))
-
-
-def _is_embedding_provider(provider) -> bool:
-    return provider is not None and callable(getattr(provider, "get_embedding", None))
+def _already_injected(parts, injection: str) -> bool:
+    """判断请求中是否已注入记忆：已有片段命中任一块标题，或与本次注入文本完全相同。"""
+    for part in parts or []:
+        text = getattr(part, "text", "") or ""
+        if text == injection or any(marker in text for marker in _INJECTION_MARKERS):
+            return True
+    return False
 
 
 @register(
@@ -140,6 +56,7 @@ class MemoraConnectPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.cfg = config
+        self.adapter = AstrBotAdapter(context, config)
         data_dir = StarTools.get_data_dir() / "memora_connect"
         os.makedirs(data_dir, exist_ok=True)
         self.data_dir = str(data_dir)
@@ -154,15 +71,22 @@ class MemoraConnectPlugin(Star):
             flush_threshold=int(config.get("topic_message_threshold", 20)),
             idle_seconds=float(config.get("formation_idle_flush_seconds", 60)),
         )
+        generation = self._prompt_template(
+            "memory_generation_prompt", validate_generation_template
+        )
         self.formation = FormationService(
             self.repo,
-            self._ask_llm,
+            self.adapter.ask_llm,
             max_session_rounds=int(config.get("max_session_rounds", 5)),
             recent_completed_count=int(
                 config.get("recent_completed_sessions_count", 5)
             ),
             history_count=int(config.get("conversation_history_count", 24)),
-            persona_fn=self._persona_text,
+            persona_fn=self.adapter.persona_text,
+            prompt_template=generation,
+        )
+        injection = self._prompt_template(
+            "memory_injection_prompt", validate_injection_template
         )
         self.recall = RecallService(
             self.repo,
@@ -175,7 +99,8 @@ class MemoraConnectPlugin(Star):
             max_injected=int(config.get("max_injected_memories", 5)),
             half_life_hours=float(config.get("recency_half_life_hours", 72)),
             enable_embedding=bool(config.get("enable_embedding_recall", False)),
-            embed_fn=self._get_embedding,
+            embed_fn=self.adapter.get_embedding,
+            injection_template=injection,
         )
 
         self._flush_locks: dict[str, asyncio.Lock] = {}
@@ -187,11 +112,22 @@ class MemoraConnectPlugin(Star):
         try:
             self.web_api = MemoryWebAPI(self.repo, context)
             self.web_api.register()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             self.web_api = None
             logger.error(f"注册 Plugin Page API 失败: {e}", exc_info=True)
 
         logger.info(f"Memora Connect v2 就绪：{self.repo.db_path}")
+
+    def _prompt_template(self, key: str, validate) -> str:
+        """读取并校验提示词模板配置；留空返回空串，配置无效时告警并回退默认模板。"""
+        raw = str(self.cfg.get(key, "") or "")
+        if not raw.strip():
+            return ""
+        error = validate(raw)
+        if error:
+            logger.warning(f"{key} 配置无效（{error}），回退内置默认模板")
+            return ""
+        return raw
 
     def _warn_legacy_scope_data(self) -> None:
         """关闭隔离时提示旧版非 default scope 历史不会自动合并。"""
@@ -211,94 +147,6 @@ class MemoraConnectPlugin(Star):
             "旧历史不会自动合并；如需访问旧群记忆可恢复 "
             "enable_group_isolation=true 或备份后自行迁移 scope_id"
         )
-
-    async def _resolve_chat_provider(self, umo=None):
-        raw = str(self.cfg.get("llm_provider", "") or "").strip()
-        if raw:
-            get_by_id = getattr(self.context, "get_provider_by_id", None)
-            provider = get_by_id(raw) if callable(get_by_id) else None
-            if _is_chat_provider(provider):
-                return provider
-            get_all = getattr(self.context, "get_all_providers", None)
-            candidates = list(get_all() or []) if callable(get_all) else []
-            provider = _find_legacy_provider(raw, candidates)
-            if _is_chat_provider(provider):
-                return provider
-            logger.warning(
-                f"llm_provider={raw!r} 找不到可用对话模型，回退默认对话模型"
-            )
-        get_async = getattr(self.context, "get_using_provider_async", None)
-        if callable(get_async):
-            return await get_async(umo=umo)
-        return self.context.get_using_provider(umo)
-
-    def _resolve_embedding_provider(self):
-        raw = str(self.cfg.get("embedding_provider", "") or "").strip()
-        get_all = getattr(self.context, "get_all_embedding_providers", None)
-        if raw:
-            get_by_id = getattr(self.context, "get_provider_by_id", None)
-            provider = get_by_id(raw) if callable(get_by_id) else None
-            if _is_embedding_provider(provider):
-                return provider
-            candidates = list(get_all() or []) if callable(get_all) else []
-            provider = _find_legacy_provider(raw, candidates)
-            if _is_embedding_provider(provider):
-                return provider
-            logger.warning(
-                f"embedding_provider={raw!r} 找不到可用嵌入模型，跳过语义召回"
-            )
-            return None
-        candidates = list(get_all() or []) if callable(get_all) else []
-        return candidates[0] if candidates else None
-
-    async def _ask_llm(self, prompt: str) -> str:
-        provider = await self._resolve_chat_provider()
-        if provider is None:
-            raise RuntimeError("无可用 LLM 提供商（检查 llm_provider 配置）")
-        response = await provider.text_chat(prompt=prompt, contexts=[])
-        return getattr(response, "completion_text", "") or ""
-
-    async def _get_embedding(self, text: str) -> list[float]:
-        provider = self._resolve_embedding_provider()
-        if not _is_embedding_provider(provider):
-            return []
-        try:
-            result = await provider.get_embedding(text)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"嵌入模型调用失败，跳过语义召回: {e}")
-            return []
-        if not isinstance(result, list) or not result:
-            logger.warning("嵌入模型返回为空或格式异常，跳过语义召回")
-            return []
-        vector: list[float] = []
-        for value in result:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                logger.warning("嵌入模型返回格式异常，跳过语义召回")
-                return []
-            vector.append(float(value))
-        return vector
-
-    async def _persona_text(self) -> str:
-        if not self.cfg.get("enable_persona_injection_in_memory_generation", True):
-            return ""
-        try:
-            pm = getattr(self.context, "persona_manager", None)
-            if pm is None:
-                return ""
-            getter = getattr(pm, "get_default_persona_v3", None)
-            if not callable(getter):
-                return ""
-            persona = getter()
-            if inspect.isawaitable(persona):
-                persona = await persona
-            if persona is None:
-                return ""
-            if isinstance(persona, dict):
-                return str(persona.get("prompt", "") or "")
-            return str(getattr(persona, "prompt", "") or "")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"读取默认人格失败，跳过人格注入: {e}")
-            return ""
 
     def resolve_scope(self, event: AstrMessageEvent) -> str:
         """关闭隔离时全部共用 default；开启时群聊=群号、私聊=u:{sender_id}。"""
@@ -350,7 +198,7 @@ class MemoraConnectPlugin(Star):
                     stats = await self.formation.flush_scope(scope_id, time.time())
                     ok = isinstance(stats, dict) and not stats.get("error")
                     logger.info(f"记忆整理完成 scope={scope_id}: {stats}")
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     logger.warning(f"记忆整理失败 scope={scope_id}: {e}")
                     ok = False
                     stats = {}
@@ -380,15 +228,13 @@ class MemoraConnectPlugin(Star):
                 await asyncio.sleep(10)
                 try:
                     self._schedule_due_flushes()
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     logger.warning(f"空闲整理调度失败: {e}")
         except asyncio.CancelledError:
             pass
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message(self, event: AstrMessageEvent):
-        if not self.cfg.get("enable_memory_system", True):
-            return
         if not self._memorable(event):
             return
         message = (event.message_str or "").strip()
@@ -407,13 +253,11 @@ class MemoraConnectPlugin(Star):
             )
             if should_flush:
                 self._request_flush(scope)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"消息入站失败: {e}")
 
     @filter.on_llm_request(priority=999)
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
-        if not self.cfg.get("enable_memory_system", True):
-            return
         if not self._memorable(event):
             return
         query = (event.message_str or "").strip()
@@ -425,14 +269,13 @@ class MemoraConnectPlugin(Star):
             injection = await self.recall.build_injection(
                 scope, query, sender_name, time.time()
             )
-            if injection and not any(
-                "【相关记忆】" in getattr(p, "text", "")
-                for p in req.extra_user_content_parts
+            if injection and not _already_injected(
+                req.extra_user_content_parts, injection
             ):
                 req.extra_user_content_parts.append(
                     TextPart(text=injection).mark_as_temp()
                 )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.error(f"LLM请求记忆召回失败: {e}", exc_info=True)
 
     async def terminate(self):
@@ -447,20 +290,16 @@ class MemoraConnectPlugin(Star):
                 pass
         try:
             self.repo.close()
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"关闭仓储失败: {e}")
         logger.info("Memora Connect v2 已安全关闭")
 
     @filter.command_group("记忆")
     def memory(self):
         """记忆管理指令组"""
-        pass
 
     @memory.command("回忆")
     async def memory_recall(self, event: AstrMessageEvent, keyword: str = ""):
-        if not self.cfg.get("enable_memory_system", True):
-            yield event.plain_result("记忆系统已禁用。")
-            return
         scope = self.resolve_scope(event)
         if not keyword:
             mems = self.repo.list_memories(scope, limit=10)
@@ -479,9 +318,6 @@ class MemoraConnectPlugin(Star):
 
     @memory.command("删除")
     async def memory_delete(self, event: AstrMessageEvent, memory_id: str):
-        if not self.cfg.get("enable_memory_system", True):
-            yield event.plain_result("记忆系统已禁用。")
-            return
         scope = self.resolve_scope(event)
         mem = self.repo.get_memory(memory_id.strip())
         if mem is None or mem.scope_id != scope:
@@ -492,9 +328,6 @@ class MemoraConnectPlugin(Star):
 
     @memory.command("状态")
     async def memory_status(self, event: AstrMessageEvent):
-        if not self.cfg.get("enable_memory_system", True):
-            yield event.plain_result("记忆系统已禁用。")
-            return
         scope = self.resolve_scope(event)
         stats = self.repo.stats(scope)
         yield event.plain_result(
@@ -514,9 +347,6 @@ class MemoraConnectPlugin(Star):
 
     @memory.command("印象")
     async def memory_impression(self, event: AstrMessageEvent, name: str):
-        if not self.cfg.get("enable_memory_system", True):
-            yield event.plain_result("记忆系统已禁用。")
-            return
         scope = self.resolve_scope(event)
         imp = self.repo.get_impression(scope, name.strip())
         parts = [f"📝 {name} 的印象摘要:"]
@@ -528,9 +358,7 @@ class MemoraConnectPlugin(Star):
             )
         else:
             parts.append(f"   尚未建立对 {name} 的印象")
-        elem = next(
-            (e for e in self.repo.list_elements(scope) if e.name == name.strip()), None
-        )
+        elem = self.repo.get_element_by_name(scope, name.strip())
         related = (
             self.repo.get_element_memories(elem.id, limit=5, scope_id=scope)
             if elem
@@ -551,22 +379,19 @@ class MemoraConnectPlugin(Star):
         Args:
             layout_style(string): 布局风格，可选 auto/force_directed/circular/kamada_kawai/spectral/community/hierarchical
         """
-        if not self.cfg.get("enable_memory_system", True):
-            yield event.plain_result("记忆系统已禁用。")
-            return
         scope = self.resolve_scope(event)
         yield event.plain_result(f"🔄 正在生成记忆图谱（布局风格: {layout_style}），请稍候...")
         try:
             image_path = await generate_graph_image(
                 self.repo, scope, os.path.join(self.data_dir, "graphs"), layout_style
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.error(f"生成记忆图谱失败: {e}", exc_info=True)
             image_path = None
         if image_path:
             try:
                 yield event.image_result(image_path)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.error(f"发送图片失败: {e}")
                 yield event.plain_result(f"✅ 图谱已生成：{image_path}")
         else:
@@ -605,8 +430,8 @@ class MemoraConnectPlugin(Star):
                         names.append((name, cat))
                         if cat == "person" and name not in participant_list:
                             participant_list.append(name)
-            except Exception:
-                pass
+            except (TypeError, ValueError):
+                logger.debug("解析 elements 失败，忽略", exc_info=True)
         if not names:
             for raw, cat in ((participants_text, "person"),
                              (location_text, "place"),
@@ -631,6 +456,31 @@ class MemoraConnectPlugin(Star):
         fused = await self.recall.recall(scope, keyword, time.time())
         return [c.memory.__dict__ for c in fused]
 
+    def _save_impression(
+        self,
+        scope: str,
+        person: str,
+        summary: str,
+        score: float | None,
+        details: str,
+        now: float | None = None,
+    ) -> float:
+        """写入人物印象并确保 person 要素存在，返回最终好感度。"""
+        current = self.repo.get_impression(scope, person)
+        new_score = (
+            max(0.0, min(1.0, float(score)))
+            if score is not None
+            else (current.score if current else 0.5)
+        )
+        text = summary.strip()
+        if details.strip():
+            text = f"{text}（{details.strip()}）"
+        if now is None:
+            now = time.time()
+        self.repo.upsert_impression(scope, person, new_score, text, now)
+        self.repo.get_or_create_element(scope, person, "person", now)
+        return new_score
+
     async def record_impression_api(self, person_name: str, summary: str,
                                     score: float | None, details: str = "",
                                     group_id: str = "") -> bool:
@@ -640,15 +490,7 @@ class MemoraConnectPlugin(Star):
         details_text = (details or "").strip()
         if not person or not summary_text:
             return False
-        current = self.repo.get_impression(scope, person)
-        new_score = max(0.0, min(1.0, float(score))) if score is not None else (
-            current.score if current else 0.5
-        )
-        if details_text:
-            summary_text = f"{summary_text}（{details_text}）"
-        now = time.time()
-        self.repo.upsert_impression(scope, person, new_score, summary_text, now)
-        self.repo.get_or_create_element(scope, person, "person", now)
+        self._save_impression(scope, person, summary_text, score, details_text)
         return True
 
     async def get_impression_summary_api(self, person_name: str,
@@ -670,7 +512,8 @@ class MemoraConnectPlugin(Star):
         self,
         event: AstrMessageEvent,
         content: str,
-        theme: str = None,
+        # 保留隐式 Optional 注解以维持 LLM 工具 schema 与既有参数契约不变
+        theme: str = None,  # noqa: RUF013
         elements: str = "",
         details: str = "",
         emotion: str = "",
@@ -692,8 +535,6 @@ class MemoraConnectPlugin(Star):
             location(string): 相关场景或地点
             tags(string): 分类标签
         """
-        if not self.cfg.get("enable_memory_system", True):
-            return "记忆系统已禁用。"
         if not content or not content.strip():
             return "创建记忆失败：内容为空"
         scope = self.resolve_scope(event)
@@ -726,14 +567,12 @@ class MemoraConnectPlugin(Star):
         Args:
             keyword(string): 要查询的关键词或内容
         """
-        if not self.cfg.get("enable_memory_system", True):
-            return "记忆系统已禁用。"
         if not keyword or not keyword.strip():
             return "没有相关记忆"
         scope = self.resolve_scope(event)
         try:
             fused = await self.recall.recall(scope, keyword.strip(), time.time())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.error(f"记忆召回工具失败：{e}")
             return "记忆召回失败"
         if not fused:
@@ -756,8 +595,6 @@ class MemoraConnectPlugin(Star):
             memory_id(string): 需要删除的记忆ID
             reason(string): 删除原因或说明
         """
-        if not self.cfg.get("enable_memory_system", True):
-            return "记忆系统已禁用。"
         scope = self.resolve_scope(event)
         mem = self.repo.get_memory(memory_id.strip())
         if mem is None or mem.scope_id != scope:
@@ -777,8 +614,6 @@ class MemoraConnectPlugin(Star):
             delta(number): 好感度调整量，可正可负
             reason(string): 调整原因和详细信息
         """
-        if not self.cfg.get("enable_memory_system", True):
-            return "记忆系统已禁用。"
         person = (person_name or "").strip()
         if not person:
             return "调整印象失败：参数不完整"
@@ -806,7 +641,8 @@ class MemoraConnectPlugin(Star):
         event: AstrMessageEvent,
         person_name: str,
         summary: str,
-        score: str = None,
+        # 保留隐式 Optional 注解以维持 LLM 工具 schema 与既有参数契约不变
+        score: str = None,  # noqa: RUF013
         details: str = "",
     ) -> MessageEventResult:
         """记录或更新对某人的印象
@@ -817,8 +653,6 @@ class MemoraConnectPlugin(Star):
             score(number): 好感度分数 (0-1)，可选
             details(string): 详细信息和背景
         """
-        if not self.cfg.get("enable_memory_system", True):
-            return "记忆系统已禁用。"
         if not person_name.strip() or not summary.strip():
             return "记录印象失败：参数不完整"
         scope = self.resolve_scope(event)
@@ -828,13 +662,7 @@ class MemoraConnectPlugin(Star):
                 score_float = max(0.0, min(1.0, float(score)))
             except (ValueError, TypeError):
                 score_float = None
-        current = self.repo.get_impression(scope, person_name.strip())
-        final_score = score_float if score_float is not None else (
-            current.score if current else 0.5
+        final_score = self._save_impression(
+            scope, person_name.strip(), summary, score_float, details
         )
-        text = summary.strip()
-        if details.strip():
-            text = f"{text}（{details.strip()}）"
-        self.repo.upsert_impression(scope, person_name.strip(), final_score, text, time.time())
-        self.repo.get_or_create_element(scope, person_name.strip(), "person", time.time())
         return f"记录印象成功，{person_name} 的好感度为 {final_score:.2f}"

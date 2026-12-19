@@ -60,17 +60,14 @@ class MemoryRepository:
         if not fts_before:
             return True
         try:
-            mem_rows = self._query("SELECT COUNT(*) AS n FROM memories")
-            fts_rows = self._query("SELECT COUNT(*) AS n FROM memories_fts")
-            fts_distinct = self._query(
-                "SELECT COUNT(*) AS n FROM (SELECT DISTINCT mem_id FROM memories_fts)"
-            )
+            row = self._query(
+                "SELECT (SELECT COUNT(*) FROM memories) AS m, "
+                "(SELECT COUNT(*) FROM memories_fts) AS f, "
+                "(SELECT COUNT(*) FROM (SELECT DISTINCT mem_id FROM memories_fts)) AS d"
+            )[0]
         except sqlite3.Error:
             return True
-        mem_count = int(mem_rows[0]["n"])
-        row_count = int(fts_rows[0]["n"])
-        distinct_count = int(fts_distinct[0]["n"])
-        return row_count != mem_count or distinct_count != mem_count
+        return int(row["f"]) != int(row["m"]) or int(row["d"]) != int(row["m"])
 
     def close(self) -> None:
         with self._lock:
@@ -119,57 +116,31 @@ class MemoryRepository:
     def list_scopes(self) -> list[str]:
         """所有出现过数据的 scope_id（memories/elements/impressions 并集）。"""
         rows = self._query(
-            """
-            SELECT DISTINCT scope_id FROM memories
-            UNION SELECT DISTINCT scope_id FROM elements
-            UNION SELECT DISTINCT scope_id FROM impressions
-            """
+            "SELECT DISTINCT scope_id FROM memories UNION SELECT DISTINCT scope_id FROM elements "
+            "UNION SELECT DISTINCT scope_id FROM impressions"
         )
         return [r[0] or "" for r in rows]
 
     def all_scope_ids(self) -> set[str]:
         """五张表并集的全部非空 scope_id（含 sessions/raw_messages，诊断用）。"""
         rows = self._query(
-            """
-            SELECT DISTINCT scope_id FROM memories
-            UNION SELECT DISTINCT scope_id FROM elements
-            UNION SELECT DISTINCT scope_id FROM impressions
-            UNION SELECT DISTINCT scope_id FROM sessions
-            UNION SELECT DISTINCT scope_id FROM raw_messages
-            """
+            "SELECT DISTINCT scope_id FROM memories UNION SELECT DISTINCT scope_id FROM elements "
+            "UNION SELECT DISTINCT scope_id FROM impressions UNION SELECT DISTINCT scope_id FROM sessions "
+            "UNION SELECT DISTINCT scope_id FROM raw_messages"
         )
         return {r[0] for r in rows if r[0]}
 
     def upsert_memory(self, memory: Memory) -> None:
         self._execute(
-            """
-            INSERT INTO memories
-                (id, scope_id, content, details, emotion, participants,
-                 embedding, strength, created_at, last_accessed, access_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                content=excluded.content,
-                details=excluded.details,
-                emotion=excluded.emotion,
-                participants=excluded.participants,
-                embedding=excluded.embedding,
-                strength=excluded.strength,
-                last_accessed=excluded.last_accessed,
-                access_count=excluded.access_count
-            """,
-            (
-                memory.id,
-                memory.scope_id,
-                memory.content,
-                memory.details,
-                memory.emotion,
-                json.dumps(memory.participants, ensure_ascii=False),
-                memory.embedding,
-                memory.strength,
-                memory.created_at,
-                memory.last_accessed,
-                memory.access_count,
-            ),
+            "INSERT INTO memories (id, scope_id, content, details, emotion, participants, embedding, "
+            "strength, created_at, last_accessed, access_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET content=excluded.content, details=excluded.details, "
+            "emotion=excluded.emotion, participants=excluded.participants, embedding=excluded.embedding, "
+            "strength=excluded.strength, last_accessed=excluded.last_accessed, "
+            "access_count=excluded.access_count",
+            (memory.id, memory.scope_id, memory.content, memory.details, memory.emotion,
+             json.dumps(memory.participants, ensure_ascii=False), memory.embedding, memory.strength,
+             memory.created_at, memory.last_accessed, memory.access_count),
         )
         self._fts_replace(memory.id, memory.content)
 
@@ -196,17 +167,10 @@ class MemoryRepository:
         by_id = {r["id"]: self._row_to_memory(r) for r in rows}
         return [by_id[i] for i in ids if i in by_id]
 
-    def list_memories(
-        self,
-        scope_id: str = "",
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[Memory]:
+    def list_memories(self, scope_id: str = "", limit: int = 100,
+                      offset: int = 0) -> list[Memory]:
         rows = self._query(
-            """
-            SELECT * FROM memories WHERE scope_id = ?
-            ORDER BY created_at DESC LIMIT ? OFFSET ?
-            """,
+            "SELECT * FROM memories WHERE scope_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
             (scope_id, max(0, limit), max(0, offset)),
         )
         return [self._row_to_memory(r) for r in rows]
@@ -214,27 +178,14 @@ class MemoryRepository:
     @staticmethod
     def _escape_like(term: str) -> str:
         """转义 LIKE 通配符（\\ % _）。"""
-        return (
-            term.replace("\\", "\\\\")
-            .replace("%", "\\%")
-            .replace("_", "\\_")
-        )
+        return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    def search_memories_by_like(
-        self,
-        scope_id: str,
-        term: str,
-        limit: int = 50,
-    ) -> list[Memory]:
+    def search_memories_by_like(self, scope_id: str, term: str,
+                                limit: int = 50) -> list[Memory]:
         pattern = f"%{self._escape_like(term)}%"
         rows = self._query(
-            """
-            SELECT * FROM memories
-            WHERE scope_id = ? AND (
-                content LIKE ? ESCAPE '\\' OR details LIKE ? ESCAPE '\\'
-            )
-            ORDER BY created_at DESC LIMIT ?
-            """,
+            "SELECT * FROM memories WHERE scope_id = ? AND (content LIKE ? ESCAPE '\\' OR "
+            "details LIKE ? ESCAPE '\\') ORDER BY created_at DESC LIMIT ?",
             (scope_id, pattern, pattern, max(1, limit)),
         )
         return [self._row_to_memory(r) for r in rows]
@@ -245,14 +196,8 @@ class MemoryRepository:
             return []
         try:
             rows = self._query(
-                """
-                SELECT f.mem_id AS mem_id
-                FROM memories_fts f
-                JOIN memories m ON m.id = f.mem_id
-                WHERE memories_fts MATCH ? AND m.scope_id = ?
-                ORDER BY rank
-                LIMIT ?
-                """,
+                "SELECT f.mem_id AS mem_id FROM memories_fts f JOIN memories m ON m.id = f.mem_id "
+                "WHERE memories_fts MATCH ? AND m.scope_id = ? ORDER BY rank LIMIT ?",
                 (terms_match, scope_id, max(1, limit)),
             )
         except sqlite3.Error:
@@ -261,34 +206,19 @@ class MemoryRepository:
 
     def touch_memory(self, memory_id: str, now: float) -> None:
         self._execute(
-            """
-            UPDATE memories
-            SET last_accessed = ?, access_count = access_count + 1
-            WHERE id = ?
-            """,
+            "UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE id = ?",
             (now, memory_id),
         )
 
-    def update_memory_fields(
-        self,
-        memory_id: str,
-        *,
-        content: str | None = None,
-        details: str | None = None,
-        emotion: str | None = None,
-        strength: float | None = None,
-    ) -> bool:
+    def update_memory_fields(self, memory_id: str, *, content: str | None = None,
+                             details: str | None = None, emotion: str | None = None,
+                             strength: float | None = None) -> bool:
         sets: list[str] = []
         params: list[object] = []
-        if content is not None:
-            sets.append("content = ?")
-            params.append(content)
-        if details is not None:
-            sets.append("details = ?")
-            params.append(details)
-        if emotion is not None:
-            sets.append("emotion = ?")
-            params.append(emotion)
+        for name, value in (("content", content), ("details", details), ("emotion", emotion)):
+            if value is not None:
+                sets.append(f"{name} = ?")
+                params.append(value)
         if strength is not None:
             sets.append("strength = ?")
             params.append(float(strength))
@@ -308,32 +238,51 @@ class MemoryRepository:
         except (TypeError, ValueError):
             participants = []
         return Memory(
-            id=row["id"],
-            scope_id=row["scope_id"],
-            content=row["content"],
-            details=row["details"],
-            emotion=row["emotion"],
+            id=row["id"], scope_id=row["scope_id"], content=row["content"],
+            details=row["details"], emotion=row["emotion"],
             participants=participants if isinstance(participants, list) else [],
-            embedding=row["embedding"],
-            strength=float(row["strength"]),
-            created_at=float(row["created_at"]),
-            last_accessed=float(row["last_accessed"]),
+            embedding=row["embedding"], strength=float(row["strength"]),
+            created_at=float(row["created_at"]), last_accessed=float(row["last_accessed"]),
             access_count=int(row["access_count"]),
+        )
+
+    def _row_to_element(self, row: sqlite3.Row) -> Element:
+        """把 elements 行转换为 Element，数值字段做类型归一。"""
+        return Element(
+            id=row["id"], scope_id=row["scope_id"], name=row["name"],
+            category=row["category"], created_at=float(row["created_at"]),
+            last_accessed=float(row["last_accessed"]), access_count=int(row["access_count"]),
+        )
+
+    def _row_to_session(self, row: sqlite3.Row) -> Session:
+        """把 sessions 行转换为 Session；keywords 非法 JSON 时回退为空列表。"""
+        try:
+            keywords = json.loads(row["keywords"])
+        except (TypeError, ValueError):
+            keywords = []
+        return Session(
+            id=row["id"], scope_id=row["scope_id"], topic=row["topic"],
+            status=row["status"], rounds=int(row["rounds"]), summary=row["summary"],
+            keywords=keywords if isinstance(keywords, list) else [], emotion=row["emotion"],
+            created_at=float(row["created_at"]), updated_at=float(row["updated_at"]),
+        )
+
+    def _row_to_impression(self, row: sqlite3.Row) -> Impression:
+        """把 impressions 行转换为 Impression。"""
+        return Impression(
+            scope_id=row["scope_id"], subject=row["subject"], score=float(row["score"]),
+            summary=row["summary"], updated_at=float(row["updated_at"]),
         )
 
     def _fts_replace(self, mem_id: str, content: str) -> None:
         if not self.fts_enabled:
             return
         try:
+            self._execute("DELETE FROM memories_fts WHERE mem_id = ?", (mem_id,))
             self._execute(
-                "DELETE FROM memories_fts WHERE mem_id = ?", (mem_id,)
-            )
-            self._execute(
-                "INSERT INTO memories_fts (mem_id, content) VALUES (?, ?)",
-                (mem_id, content),
+                "INSERT INTO memories_fts (mem_id, content) VALUES (?, ?)", (mem_id, content)
             )
         except sqlite3.Error:
-            # FTS 同步失败时静默跳过
             pass
 
     def _rebuild_fts(self) -> None:
@@ -348,88 +297,51 @@ class MemoryRepository:
         except sqlite3.Error:
             pass
 
-    def get_or_create_element(
-        self,
-        scope_id: str,
-        name: str,
-        category: str,
-        now: float,
-    ) -> Element:
+    def get_or_create_element(self, scope_id: str, name: str, category: str,
+                              now: float) -> Element:
         name = name.strip()
         if category not in CATEGORIES:
             category = "trait"
         rows = self._query(
-            "SELECT * FROM elements WHERE scope_id = ? AND name = ?",
-            (scope_id, name),
+            "SELECT * FROM elements WHERE scope_id = ? AND name = ?", (scope_id, name)
         )
         if rows:
             row = rows[0]
+            element = self._row_to_element(row)
             if row["category"] != category:
                 self._execute(
                     "UPDATE elements SET category = ? WHERE id = ?", (category, row["id"])
                 )
-            return Element(
-                id=row["id"],
-                scope_id=scope_id,
-                name=name,
-                category=category,
-                created_at=float(row["created_at"]),
-                last_accessed=float(row["last_accessed"]),
-                access_count=int(row["access_count"]),
-            )
+                element.category = category
+            return element
         element = Element(
-            id=new_id("elem"),
-            scope_id=scope_id,
-            name=name,
-            category=category,
-            created_at=now,
-            last_accessed=now,
+            id=new_id("elem"), scope_id=scope_id, name=name,
+            category=category, created_at=now, last_accessed=now,
         )
         self._execute(
-            """
-            INSERT INTO elements
-                (id, scope_id, name, category, created_at, last_accessed, access_count)
-            VALUES (?, ?, ?, ?, ?, ?, 0)
-            """,
+            "INSERT INTO elements (id, scope_id, name, category, created_at, last_accessed, "
+            "access_count) VALUES (?, ?, ?, ?, ?, ?, 0)",
             (element.id, scope_id, name, category, now, now),
         )
         return element
 
     def get_element(self, element_id: str) -> Element | None:
+        """按 id 取要素；不存在返回 None。"""
         rows = self._query("SELECT * FROM elements WHERE id = ?", (element_id,))
-        if not rows:
-            return None
-        r = rows[0]
-        return Element(
-            id=r["id"],
-            scope_id=r["scope_id"],
-            name=r["name"],
-            category=r["category"],
-            created_at=float(r["created_at"]),
-            last_accessed=float(r["last_accessed"]),
-            access_count=int(r["access_count"]),
+        return self._row_to_element(rows[0]) if rows else None
+
+    def get_element_by_name(self, scope_id: str, name: str) -> Element | None:
+        """按 scope 与名称精确取要素；不存在返回 None。"""
+        rows = self._query(
+            "SELECT * FROM elements WHERE scope_id = ? AND name = ?", (scope_id, name)
         )
+        return self._row_to_element(rows[0]) if rows else None
 
     def list_elements(self, scope_id: str = "") -> list[Element]:
-        if scope_id:
-            rows = self._query(
-                "SELECT * FROM elements WHERE scope_id = ? ORDER BY access_count DESC",
-                (scope_id,),
-            )
-        else:
-            rows = self._query("SELECT * FROM elements")
-        return [
-            Element(
-                id=r["id"],
-                scope_id=r["scope_id"],
-                name=r["name"],
-                category=r["category"],
-                created_at=float(r["created_at"]),
-                last_accessed=float(r["last_accessed"]),
-                access_count=int(r["access_count"]),
-            )
-            for r in rows
-        ]
+        """列出要素；scope_id 为空返回全部（无排序），非空按访问次数降序。"""
+        where = "WHERE scope_id = ? ORDER BY access_count DESC" if scope_id else ""
+        rows = self._query(f"SELECT * FROM elements {where}", (scope_id,) if scope_id else ())
+        return [self._row_to_element(r) for r in rows]
 
     def rename_element(self, element_id: str, new_name: str) -> bool:
         cur = self._execute(
@@ -448,124 +360,78 @@ class MemoryRepository:
 
     def link_memory_element(self, memory_id: str, element_id: str, role: str = "") -> None:
         self._execute(
-            """
-            INSERT OR REPLACE INTO memory_elements (memory_id, element_id, role)
-            VALUES (?, ?, ?)
-            """,
+            "INSERT OR REPLACE INTO memory_elements (memory_id, element_id, role) VALUES (?, ?, ?)",
             (memory_id, element_id, role),
         )
 
-    def replace_memory_elements(
-        self, memory_id: str, element_id: str | None, role: str = ""
-    ) -> None:
+    def replace_memory_elements(self, memory_id: str, element_id: str | None,
+                                role: str = "") -> None:
         """替换记忆的要素链接：先清空旧链接，element_id 非空再链接新要素。"""
         self._execute("DELETE FROM memory_elements WHERE memory_id = ?", (memory_id,))
         if element_id:
             self.link_memory_element(memory_id, element_id, role)
 
     def get_memory_elements(self, memory_id: str) -> list[tuple[Element, str]]:
+        """返回记忆关联的 (要素, 角色) 列表。"""
         rows = self._query(
-            """
-            SELECT e.id, e.scope_id, e.name, e.category, e.created_at,
-                   e.last_accessed, e.access_count, me.role
-            FROM memory_elements me
-            JOIN elements e ON e.id = me.element_id
-            WHERE me.memory_id = ?
-            """,
+            "SELECT e.id, e.scope_id, e.name, e.category, e.created_at, e.last_accessed, "
+            "e.access_count, me.role FROM memory_elements me JOIN elements e ON e.id = me.element_id "
+            "WHERE me.memory_id = ?",
             (memory_id,),
         )
-        return [
-            (
-                Element(
-                    id=r["id"],
-                    scope_id=r["scope_id"],
-                    name=r["name"],
-                    category=r["category"],
-                    created_at=float(r["created_at"]),
-                    last_accessed=float(r["last_accessed"]),
-                    access_count=int(r["access_count"]),
-                ),
-                r["role"],
-            )
-            for r in rows
-        ]
+        return [(self._row_to_element(r), r["role"]) for r in rows]
 
-    def get_element_memories(
-        self,
-        element_id: str,
-        limit: int = 50,
-        scope_id: str | None = None,
-    ) -> list[Memory]:
-        if scope_id is None:
-            rows = self._query(
-                """
-                SELECT m.* FROM memory_elements me
-                JOIN memories m ON m.id = me.memory_id
-                WHERE me.element_id = ?
-                ORDER BY m.created_at DESC LIMIT ?
-                """,
-                (element_id, max(1, limit)),
-            )
-        else:
-            rows = self._query(
-                """
-                SELECT m.* FROM memory_elements me
-                JOIN memories m ON m.id = me.memory_id
-                WHERE me.element_id = ? AND m.scope_id = ?
-                ORDER BY m.created_at DESC LIMIT ?
-                """,
-                (element_id, scope_id, max(1, limit)),
-            )
+    def get_element_memories(self, element_id: str, limit: int = 50,
+                             scope_id: str | None = None) -> list[Memory]:
+        """按创建时间降序列出要素关联记忆；scope_id 非 None 时仅限该 scope。"""
+        where = "WHERE me.element_id = ?"
+        params: list[object] = [element_id]
+        if scope_id is not None:
+            where += " AND m.scope_id = ?"
+            params.append(scope_id)
+        rows = self._query(
+            f"SELECT m.* FROM memory_elements me JOIN memories m ON m.id = me.memory_id "
+            f"{where} ORDER BY m.created_at DESC LIMIT ?",
+            (*params, max(1, limit)),
+        )
         return [self._row_to_memory(r) for r in rows]
 
     @staticmethod
     def canonical_edge(a: str, b: str) -> tuple[str, str]:
         return (a, b) if a < b else (b, a)
 
-    def upsert_connection(self, from_element: str, to_element: str,
-                          relation: str, now: float) -> None:
+    def upsert_connection(self, from_element: str, to_element: str, relation: str,
+                          now: float) -> None:
         lo, hi = self.canonical_edge(from_element, to_element)
         self._execute(
-            """
-            INSERT INTO connections (from_element, to_element, relation, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(from_element, to_element) DO UPDATE SET
-                relation = excluded.relation,
-                updated_at = excluded.updated_at
-            """,
+            "INSERT INTO connections (from_element, to_element, relation, updated_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(from_element, to_element) DO UPDATE SET "
+            "relation = excluded.relation, updated_at = excluded.updated_at",
             (lo, hi, relation, now),
         )
 
     def delete_connection(self, from_element: str, to_element: str) -> bool:
         lo, hi = self.canonical_edge(from_element, to_element)
         cur = self._execute(
-            "DELETE FROM connections WHERE from_element = ? AND to_element = ?",
-            (lo, hi),
+            "DELETE FROM connections WHERE from_element = ? AND to_element = ?", (lo, hi)
         )
         return cur.rowcount > 0
 
     def list_connections(self, scope_id: str = "") -> list[dict]:
+        """列出连接；scope_id 为空返回全部（含孤立边），非空按 from 要素所属 scope 过滤。"""
         if scope_id:
-            rows = self._query(
-                """
-                SELECT c.from_element, c.to_element, c.relation, c.updated_at
-                FROM connections c
-                JOIN elements e ON e.id = c.from_element
-                WHERE e.scope_id = ?
-                """,
-                (scope_id,),
+            sql = (
+                "SELECT c.from_element, c.to_element, c.relation, c.updated_at "
+                "FROM connections c JOIN elements e ON e.id = c.from_element WHERE e.scope_id = ?"
             )
+            params: tuple = (scope_id,)
         else:
-            rows = self._query(
-                "SELECT from_element, to_element, relation, updated_at FROM connections"
-            )
+            sql = "SELECT from_element, to_element, relation, updated_at FROM connections"
+            params = ()
+        rows = self._query(sql, params)
         return [
-            {
-                "from_element": r["from_element"],
-                "to_element": r["to_element"],
-                "relation": r["relation"],
-                "updated_at": float(r["updated_at"]),
-            }
+            {"from_element": r["from_element"], "to_element": r["to_element"],
+             "relation": r["relation"], "updated_at": float(r["updated_at"])}
             for r in rows
         ]
 
@@ -573,37 +439,21 @@ class MemoryRepository:
         """返回与给定元素有一条边相连的新邻居（结果排除输入集合本身）。"""
         if not element_ids:
             return set()
-        chunks: list[str] = []
-        params: list[object] = list(element_ids)
         placeholders = ",".join("?" for _ in element_ids)
-        chunks.append(
-            f"SELECT to_element AS n FROM connections WHERE from_element IN ({placeholders})"
+        sql = (
+            f"SELECT to_element AS n FROM connections WHERE from_element IN ({placeholders}) "
+            f"UNION SELECT from_element AS n FROM connections WHERE to_element IN ({placeholders})"
         )
-        chunks.append(
-            f"SELECT from_element AS n FROM connections WHERE to_element IN ({placeholders})"
-        )
-        sql = " UNION ".join(chunks)
-        rows = self._query(sql, tuple(params) + tuple(params))
-        neighbors = {r["n"] for r in rows} - set(element_ids)
-        return neighbors
+        rows = self._query(sql, tuple(element_ids) + tuple(element_ids))
+        return {r["n"] for r in rows} - set(element_ids)
 
-    def upsert_impression(
-        self,
-        scope_id: str,
-        subject: str,
-        score: float,
-        summary: str,
-        now: float,
-    ) -> None:
+    def upsert_impression(self, scope_id: str, subject: str, score: float,
+                          summary: str, now: float) -> None:
         self._execute(
-            """
-            INSERT INTO impressions (scope_id, subject, score, summary, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(scope_id, subject) DO UPDATE SET
-                score = excluded.score,
-                summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE impressions.summary END,
-                updated_at = excluded.updated_at
-            """,
+            "INSERT INTO impressions (scope_id, subject, score, summary, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(scope_id, subject) DO UPDATE SET "
+            "score = excluded.score, summary = CASE WHEN excluded.summary != '' THEN "
+            "excluded.summary ELSE impressions.summary END, updated_at = excluded.updated_at",
             (scope_id, subject, max(0.0, min(1.0, float(score))), summary, now),
         )
 
@@ -618,151 +468,58 @@ class MemoryRepository:
             return new_score
 
     def get_impression(self, scope_id: str, subject: str) -> Impression | None:
+        """按 scope 与对象名取印象；不存在返回 None。"""
         rows = self._query(
             "SELECT * FROM impressions WHERE scope_id = ? AND subject = ?",
             (scope_id, subject),
         )
-        if not rows:
-            return None
-        r = rows[0]
-        return Impression(
-            scope_id=scope_id,
-            subject=subject,
-            score=float(r["score"]),
-            summary=r["summary"],
-            updated_at=float(r["updated_at"]),
-        )
+        return self._row_to_impression(rows[0]) if rows else None
 
     def list_impressions(self, scope_id: str = "") -> list[Impression]:
-        params: tuple = ()
-        where = ""
-        if scope_id:
-            where = "WHERE scope_id = ?"
-            params = (scope_id,)
+        """按更新时间降序列出印象；scope_id 为空返回全部。"""
+        where = "WHERE scope_id = ?" if scope_id else ""
         rows = self._query(
-            f"SELECT * FROM impressions {where} ORDER BY updated_at DESC", params
+            f"SELECT * FROM impressions {where} ORDER BY updated_at DESC",
+            (scope_id,) if scope_id else (),
         )
-        return [
-            Impression(
-                scope_id=r["scope_id"],
-                subject=r["subject"],
-                score=float(r["score"]),
-                summary=r["summary"],
-                updated_at=float(r["updated_at"]),
-            )
-            for r in rows
-        ]
+        return [self._row_to_impression(r) for r in rows]
 
     def upsert_session(self, session: Session) -> None:
         self._execute(
-            """
-            INSERT INTO sessions
-                (id, scope_id, topic, status, rounds, summary, keywords,
-                 emotion, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                topic = excluded.topic,
-                status = excluded.status,
-                rounds = excluded.rounds,
-                summary = excluded.summary,
-                keywords = excluded.keywords,
-                emotion = excluded.emotion,
-                updated_at = excluded.updated_at
-            """,
-            (
-                session.id,
-                session.scope_id,
-                session.topic,
-                session.status,
-                session.rounds,
-                session.summary,
-                json.dumps(session.keywords, ensure_ascii=False),
-                session.emotion,
-                session.created_at,
-                session.updated_at,
-            ),
+            "INSERT INTO sessions (id, scope_id, topic, status, rounds, summary, keywords, "
+            "emotion, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET topic = excluded.topic, status = excluded.status, "
+            "rounds = excluded.rounds, summary = excluded.summary, keywords = excluded.keywords, "
+            "emotion = excluded.emotion, updated_at = excluded.updated_at",
+            (session.id, session.scope_id, session.topic, session.status, session.rounds,
+             session.summary, json.dumps(session.keywords, ensure_ascii=False),
+             session.emotion, session.created_at, session.updated_at),
         )
 
     def get_session(self, session_id: str) -> Session | None:
+        """按 id 取会话；不存在返回 None。"""
         rows = self._query("SELECT * FROM sessions WHERE id = ?", (session_id,))
-        if not rows:
-            return None
-        r = rows[0]
-        try:
-            keywords = json.loads(r["keywords"])
-        except (TypeError, ValueError):
-            keywords = []
-        return Session(
-            id=r["id"],
-            scope_id=r["scope_id"],
-            topic=r["topic"],
-            status=r["status"],
-            rounds=int(r["rounds"]),
-            summary=r["summary"],
-            keywords=keywords if isinstance(keywords, list) else [],
-            emotion=r["emotion"],
-            created_at=float(r["created_at"]),
-            updated_at=float(r["updated_at"]),
+        return self._row_to_session(rows[0]) if rows else None
+
+    def list_sessions(self, scope_id: str, status: str | None = None,
+                      limit: int = 20) -> list[Session]:
+        """按更新时间降序列出 scope 下会话；status 非 None 时按状态过滤。"""
+        where = "WHERE scope_id = ?"
+        params: list[object] = [scope_id]
+        if status is not None:
+            where += " AND status = ?"
+            params.append(status)
+        rows = self._query(
+            f"SELECT * FROM sessions {where} ORDER BY updated_at DESC LIMIT ?",
+            (*params, max(1, limit)),
         )
+        return [self._row_to_session(r) for r in rows]
 
-    def list_sessions(
-        self,
-        scope_id: str,
-        status: str | None = None,
-        limit: int = 20,
-    ) -> list[Session]:
-        if status is None:
-            rows = self._query(
-                """
-                SELECT * FROM sessions WHERE scope_id = ?
-                ORDER BY updated_at DESC LIMIT ?
-                """,
-                (scope_id, max(1, limit)),
-            )
-        else:
-            rows = self._query(
-                """
-                SELECT * FROM sessions WHERE scope_id = ? AND status = ?
-                ORDER BY updated_at DESC LIMIT ?
-                """,
-                (scope_id, status, max(1, limit)),
-            )
-        sessions = []
-        for r in rows:
-            try:
-                keywords = json.loads(r["keywords"])
-            except (TypeError, ValueError):
-                keywords = []
-            sessions.append(
-                Session(
-                    id=r["id"],
-                    scope_id=r["scope_id"],
-                    topic=r["topic"],
-                    status=r["status"],
-                    rounds=int(r["rounds"]),
-                    summary=r["summary"],
-                    keywords=keywords if isinstance(keywords, list) else [],
-                    emotion=r["emotion"],
-                    created_at=float(r["created_at"]),
-                    updated_at=float(r["updated_at"]),
-                )
-            )
-        return sessions
-
-    def append_raw(
-        self,
-        scope_id: str,
-        content: str,
-        sender_id: str,
-        sender_name: str,
-        ts: float,
-    ) -> int:
+    def append_raw(self, scope_id: str, content: str, sender_id: str,
+                   sender_name: str, ts: float) -> int:
         cur = self._execute(
-            """
-            INSERT INTO raw_messages
-                (scope_id, content, sender_id, sender_name, ts)
-            VALUES (?, ?, ?, ?, ?)
-            """,
+            "INSERT INTO raw_messages (scope_id, content, sender_id, sender_name, ts) "
+            "VALUES (?, ?, ?, ?, ?)",
             (scope_id, content, sender_id, sender_name, ts),
         )
         self.trim_raw(scope_id, self.raw_cap)
@@ -770,28 +527,17 @@ class MemoryRepository:
 
     def trim_raw(self, scope_id: str, keep: int) -> None:
         self._execute(
-            """
-            DELETE FROM raw_messages
-            WHERE scope_id = ? AND seq NOT IN (
-                SELECT seq FROM raw_messages WHERE scope_id = ?
-                ORDER BY seq DESC LIMIT ?
-            )
-            """,
+            "DELETE FROM raw_messages WHERE scope_id = ? AND seq NOT IN ("
+            "SELECT seq FROM raw_messages WHERE scope_id = ? ORDER BY seq DESC LIMIT ?)",
             (scope_id, scope_id, max(1, keep)),
         )
 
     def list_raw(self, scope_id: str, limit: int = 200) -> list[dict]:
         """返回最新 limit 条缓冲消息，按时间正序（seq ASC）。"""
         rows = self._query(
-            """
-            SELECT seq, content, sender_id, sender_name, ts
-            FROM (
-                SELECT seq, content, sender_id, sender_name, ts
-                FROM raw_messages WHERE scope_id = ?
-                ORDER BY seq DESC LIMIT ?
-            )
-            ORDER BY seq ASC
-            """,
+            "SELECT seq, content, sender_id, sender_name, ts FROM ("
+            "SELECT seq, content, sender_id, sender_name, ts FROM raw_messages "
+            "WHERE scope_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
             (scope_id, max(1, limit)),
         )
         return [dict(r) for r in rows]
@@ -820,11 +566,7 @@ class MemoryRepository:
         rows = self._query(
             "SELECT scope_id, MAX(ts) AS last_ts FROM raw_messages GROUP BY scope_id"
         )
-        return {
-            r["scope_id"]: float(r["last_ts"])
-            for r in rows
-            if r["last_ts"] is not None
-        }
+        return {r["scope_id"]: float(r["last_ts"]) for r in rows if r["last_ts"] is not None}
 
     def clear_raw(self, scope_id: str) -> None:
         self._execute("DELETE FROM raw_messages WHERE scope_id = ?", (scope_id,))
@@ -843,9 +585,11 @@ class MemoryRepository:
             if scope_id
             else ""
         )
+
         def _count(table: str, where: str, p: tuple) -> int:
             rows = self._query(f"SELECT COUNT(*) AS n FROM {table} {where}", p)
             return int(rows[0]["n"]) if rows else 0
+
         return {
             "memories": _count("memories", scope_where, params),
             "elements": _count("elements", scope_where, params),

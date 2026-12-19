@@ -10,11 +10,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from conftest import load_plugin_modules  # noqa: E402
+from conftest import load_plugin_modules
 
-mods = load_plugin_modules(["domain.scoring", "domain.models"])
+mods = load_plugin_modules(["domain.scoring", "domain.models", "domain.prompts"])
 scoring = mods["memora.domain.scoring"]
 models = mods["memora.domain.models"]
+prompts = mods["memora.domain.prompts"]
 
 
 def _mem(mid, content, created_at=None, strength=1.0):
@@ -121,7 +122,7 @@ class TestFuseCandidates:
         out = scoring.fuse_candidates(
             {"s": strong_new, "o": weak_old}, {"kw": 1.0}, now, 24, 0.0, 5
         )
-        assert out[0].memory_id == "s"
+        assert out[0].memory.id == "s"
 
     def test_threshold_and_limit(self):
         now = time.time()
@@ -176,38 +177,38 @@ class TestParseAnalysis:
         import json
 
         raw = json.dumps(data, ensure_ascii=False)
-        assert scoring.parse_analysis(raw) == data
-        assert scoring.parse_analysis(f"好的，如下：\n{raw}\n以上") == data
+        assert prompts.parse_analysis(raw) == data
+        assert prompts.parse_analysis(f"好的，如下：\n{raw}\n以上") == data
 
     def test_trailing_comma_and_invalid(self):
         raw = '{"sessions": [{"topic": "t",}]}'
-        assert scoring.parse_analysis(raw)["sessions"][0]["topic"] == "t"
-        assert scoring.parse_analysis("完全不是 JSON") is None
-        assert scoring.parse_analysis("") is None
+        assert prompts.parse_analysis(raw)["sessions"][0]["topic"] == "t"
+        assert prompts.parse_analysis("完全不是 JSON") is None
+        assert prompts.parse_analysis("") is None
 
     def test_trailing_comma_regex_does_not_touch_strings(self):
         raw = '{"sessions": [{"topic": "用户写代码常犯,} 尾逗号错误",}]}'
-        data = scoring.parse_analysis(raw)
+        data = prompts.parse_analysis(raw)
         assert data["sessions"][0]["topic"] == "用户写代码常犯,} 尾逗号错误"
 
         raw_bracket = '{"sessions": [{"topic": "数组写法 , ] 结束",}]}'
-        assert scoring.parse_analysis(raw_bracket)["sessions"][0]["topic"] == "数组写法 , ] 结束"
+        assert prompts.parse_analysis(raw_bracket)["sessions"][0]["topic"] == "数组写法 , ] 结束"
 
         raw_escape = '{"sessions": [{"topic": "他说 \\"逗号,} 不算\\" 结束",}]}'
-        assert scoring.parse_analysis(raw_escape)["sessions"][0]["topic"] == '他说 "逗号,} 不算" 结束'
+        assert prompts.parse_analysis(raw_escape)["sessions"][0]["topic"] == '他说 "逗号,} 不算" 结束'
 
-        assert scoring.parse_analysis('{"sessions": [],}') == {"sessions": []}
+        assert prompts.parse_analysis('{"sessions": [],}') == {"sessions": []}
         import json as _json
 
         assert _json.loads(
-            scoring._strip_trailing_commas_outside_strings('{"a": 1,}')
+            prompts._strip_trailing_commas_outside_strings('{"a": 1,}')
         ) == {"a": 1}
-        assert scoring.parse_analysis("完全不是 JSON") is None
+        assert prompts.parse_analysis("完全不是 JSON") is None
 
 
 class TestPromptAndInjection:
     def test_prompt_contains_context(self):
-        prompt = scoring.build_analysis_prompt(
+        prompt = prompts.build_analysis_prompt(
             known_elements={"人物": ["张三"]},
             active_sessions=[{"id": "s1", "topic": "旅行", "rounds": 2, "summary": "计划中"}],
             completed_summaries=["上周聊了工作"],
@@ -221,7 +222,7 @@ class TestPromptAndInjection:
 
     def test_injection_blocks(self):
         cand = scoring.RecallCandidate(memory=_mem("m1", "一起吃火锅", created_at=time.time()))
-        text = scoring.build_injection_text(
+        text = prompts.build_injection_text(
             [cand], "【人物印象】张三：靠谱", "旅行计划", "周末去哪？", "张三"
         )
         assert "【人物印象】" in text
@@ -233,17 +234,17 @@ class TestPromptAndInjection:
             memory=models.Memory(id="m2", scope_id="s", content="x",
                                  participants=["张三"], created_at=time.time())
         )
-        text2 = scoring.build_injection_text([cand2], "", "", "", "张三")
+        text2 = prompts.build_injection_text([cand2], "", "", "", "张三")
         assert "我记得：" in text2
 
     def test_injection_renders_all_passed_memories(self):
         cands = [scoring.RecallCandidate(memory=_mem(f"m{i}", f"记忆{i}")) for i in range(8)]
-        text = scoring.build_injection_text(cands, "", "", "", "")
+        text = prompts.build_injection_text(cands, "", "", "", "")
         for i in range(8):
             assert f"记忆{i}" in text
 
     def test_prompt_mentions_max_session_rounds(self):
-        prompt = scoring.build_analysis_prompt(
+        prompt = prompts.build_analysis_prompt(
             {}, [], [], [], "", max_session_rounds=7
         )
         assert "max_session_rounds" in prompt
@@ -254,13 +255,13 @@ class TestPromptAndInjection:
         summaries = [f"S-newest{i}" for i in range(1, 6)] + [
             f"S-older{i}" for i in range(6, 11)
         ]
-        prompt = scoring.build_analysis_prompt({}, [], summaries, [], "")
+        prompt = prompts.build_analysis_prompt({}, [], summaries, [], "")
         for i in range(1, 6):
             assert f"S-newest{i}" in prompt
         for i in range(6, 11):
             assert f"S-older{i}" not in prompt
 
-        prompt7 = scoring.build_analysis_prompt(
+        prompt7 = prompts.build_analysis_prompt(
             {}, [], summaries, [], "", max_completed_sessions=7
         )
         for label in [f"S-newest{i}" for i in range(1, 6)] + ["S-older6", "S-older7"]:
