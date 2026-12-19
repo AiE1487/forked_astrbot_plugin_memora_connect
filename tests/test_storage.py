@@ -3,18 +3,28 @@ Phase 1 测试：schema + repository（真实 SQLite，临时目录）。
 """
 
 import sys
+import threading
 import time
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from conftest import load_plugin_modules  # noqa: E402
 
 mods = load_plugin_modules(
-    ["storage.schema", "storage.repository", "domain.models", "domain.scoring"]
+    [
+        "storage.schema",
+        "storage.repository",
+        "domain.models",
+        "domain.scoring",
+        "memory.visualization",
+    ]
 )
 models = mods["memora.domain.models"]
 repo_mod = mods["memora.storage.repository"]
+vis_mod = mods["memora.memory.visualization"]
 Memory = models.Memory
 Session = models.Session
 
@@ -98,6 +108,76 @@ class TestMemoryCrud:
         finally:
             repo.close()
 
+    def test_fts_survives_reopen(self, tmp_path):
+        db_path = str(tmp_path / "t.db")
+        repo = repo_mod.MemoryRepository(db_path)
+        try:
+            repo.upsert_memory(_memory("m1", content="我们一起去了电影院"))
+            assert repo.ids_from_fts('"电影院"', "s1") == ["m1"]
+        finally:
+            repo.close()
+        repo = repo_mod.MemoryRepository(db_path)
+        try:
+            assert repo.fts_enabled is True
+            assert repo.ids_from_fts('"电影院"', "s1") == ["m1"]
+        finally:
+            repo.close()
+
+    def test_fts_rebuilds_partial_legacy_index(self, tmp_path):
+        db_path = str(tmp_path / "t.db")
+        repo = repo_mod.MemoryRepository(db_path)
+        try:
+            repo.upsert_memory(_memory("m1", content="去电影院"))
+            repo.upsert_memory(_memory("m2", content="吃火锅了"))
+            # 模拟旧版重启后 FTS 非空但只含部分新记忆
+            repo._execute("DELETE FROM memories_fts WHERE mem_id = ?", ("m1",))
+            assert repo.ids_from_fts('"电影院"', "s1") == []
+            assert repo.ids_from_fts('"火锅了"', "s1") == ["m2"]
+        finally:
+            repo.close()
+        repo = repo_mod.MemoryRepository(db_path)
+        try:
+            assert repo.fts_enabled is True
+            assert repo.ids_from_fts('"电影院"', "s1") == ["m1"]
+            assert repo.ids_from_fts('"火锅了"', "s1") == ["m2"]
+        finally:
+            repo.close()
+
+    def test_fts_rebuilds_after_all_rows_deleted(self, tmp_path):
+        db_path = str(tmp_path / "t.db")
+        repo = repo_mod.MemoryRepository(db_path)
+        try:
+            repo.upsert_memory(_memory("m1", content="去电影院"))
+            repo.upsert_memory(_memory("m2", content="吃火锅了"))
+            repo._execute("DELETE FROM memories_fts")
+        finally:
+            repo.close()
+        repo = repo_mod.MemoryRepository(db_path)
+        try:
+            assert repo.fts_enabled is True
+            assert repo.ids_from_fts('"电影院"', "s1") == ["m1"]
+            assert repo.ids_from_fts('"火锅了"', "s1") == ["m2"]
+        finally:
+            repo.close()
+
+    def test_like_escapes_wildcards(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            repo.upsert_memory(_memory("m1", content="普通记忆"))
+            repo.upsert_memory(_memory("m2", content="有_下划线"))
+            repo.upsert_memory(_memory("m3", content="100%完成"))
+            assert [
+                m.id for m in repo.search_memories_by_like("s1", "_")
+            ] == ["m2"]
+            assert [
+                m.id for m in repo.search_memories_by_like("s1", "%")
+            ] == ["m3"]
+            assert [
+                m.id for m in repo.search_memories_by_like("s1", "普通")
+            ] == ["m1"]
+        finally:
+            repo.close()
+
     def test_touch_and_update_fields(self, tmp_path):
         repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
         try:
@@ -147,6 +227,24 @@ class TestElementsAndConnections:
             assert links[0][0].id == e.id and links[0][1] == "subject"
             mems = repo.get_element_memories(e.id)
             assert [m.id for m in mems] == ["m1"]
+        finally:
+            repo.close()
+
+    def test_get_element_memories_scope_filter(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            e = repo.get_or_create_element("s1", "张三", "person", 1.0)
+            repo.upsert_memory(_memory("m1", scope="s1", content="同 scope",
+                                       created_at=1.0))
+            repo.upsert_memory(_memory("m2", scope="s2", content="跨 scope",
+                                       created_at=2.0))
+            repo.link_memory_element("m1", e.id, "subject")
+            repo.link_memory_element("m2", e.id, "")
+            assert [m.id for m in repo.get_element_memories(e.id)] == ["m2", "m1"]
+            assert [
+                m.id for m in repo.get_element_memories(e.id, scope_id="s1")
+            ] == ["m1"]
+            assert repo.get_element_memories(e.id, scope_id="s3") == []
         finally:
             repo.close()
 
@@ -202,6 +300,41 @@ class TestImpressions:
         finally:
             repo.close()
 
+    def test_adjust_impression_serializes_read_modify_write(
+        self, tmp_path, monkeypatch
+    ):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            now = time.time()
+            repo.upsert_impression("s1", "张三", 0.5, "初识", now)
+            original = repo.get_impression
+
+            def slow_get(scope_id, subject):
+                result = original(scope_id, subject)
+                time.sleep(0.05)
+                return result
+
+            monkeypatch.setattr(repo, "get_impression", slow_get)
+            results: list[float] = []
+            barrier = threading.Barrier(2)
+
+            def worker():
+                barrier.wait(timeout=5)
+                results.append(repo.adjust_impression("s1", "张三", 0.1, now))
+
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+            assert all(not t.is_alive() for t in threads)
+            assert sorted(results) == pytest.approx([0.6, 0.7])
+            imp = repo.get_impression("s1", "张三")
+            assert imp.score == pytest.approx(0.7)
+            assert imp.summary == "初识"
+        finally:
+            repo.close()
+
     def test_list_and_stats(self, tmp_path):
         repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
         try:
@@ -209,6 +342,29 @@ class TestImpressions:
             repo.upsert_impression("s2", "李四", 0.4, "b", 1.0)
             assert {i.subject for i in repo.list_impressions("s1")} == {"张三"}
             assert len(repo.list_impressions()) == 2
+        finally:
+            repo.close()
+
+
+class TestVisualizationScope:
+    def test_element_stats_and_graph_filter_scope(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            e = repo.get_or_create_element("s1", "张三", "person", 1.0)
+            repo.upsert_memory(_memory("m1", scope="s1", content="同 scope",
+                                       created_at=1.0))
+            repo.upsert_memory(_memory("m2", scope="s2", content="跨 scope",
+                                       created_at=2.0))
+            repo.link_memory_element("m1", e.id, "subject")
+            # 模拟旧数据残留的跨 scope 链接
+            repo.link_memory_element("m2", e.id, "")
+            stats = vis_mod._element_stats(repo, [e], "s1")
+            assert stats[e.id]["count"] == 1
+            data = vis_mod.prepare_graph_data(repo, "s1")
+            assert data["error"] is None
+            node = next(n for n in data["nodes"] if n["id"] == e.id)
+            assert node["count"] == 1
+            assert node["avg_strength"] == pytest.approx(1.0)
         finally:
             repo.close()
 
@@ -241,8 +397,6 @@ class TestSessions:
                                         status="completed", created_at=now, updated_at=now))
             assert {s.id for s in repo.list_sessions("s1")} == {"a", "b"}
             assert {s.id for s in repo.list_sessions("s1", status="completed")} == {"b"}
-            assert repo.delete_session("b") is True
-            assert repo.list_sessions("s1", status="completed") == []
         finally:
             repo.close()
 
@@ -264,6 +418,61 @@ class TestRawBuffer:
         finally:
             repo.close()
 
+    def test_list_raw_returns_newest_and_delete_raw_seqs(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            for i in range(5):
+                repo.append_raw("s1", f"消息{i}", f"u{i}", f"用户{i}", 1000.0 + i)
+            repo.append_raw("s2", "其它范围", "u9", "用户9", 1000.0)
+            newest = repo.list_raw("s1", 2)
+            assert [r["content"] for r in newest] == ["消息3", "消息4"]
+            seqs = [r["seq"] for r in newest]
+            assert repo.delete_raw_seqs("s1", seqs) == 2
+            assert repo.list_raw("s1", 10)[0]["content"] == "消息0"
+            assert [r["content"] for r in repo.list_raw("s1")] == [
+                "消息0", "消息1", "消息2"
+            ]
+            assert repo.count_raw("s1") == 3
+            assert repo.count_raw_before("s1", seqs[0]) == 3
+            assert repo.count_raw_before("s1", seqs[1]) == 3
+            assert repo.delete_raw_seqs("s1", []) == 0
+            assert [r["content"] for r in repo.list_raw("s2")] == ["其它范围"]
+        finally:
+            repo.close()
+
+    def test_raw_scope_last_ts(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            repo.append_raw("s1", "旧", "u1", "甲", 100.0)
+            repo.append_raw("s1", "新", "u1", "甲", 200.0)
+            repo.append_raw("s2", "另一条", "u2", "乙", 150.0)
+            assert repo.raw_scope_last_ts() == {"s1": 200.0, "s2": 150.0}
+        finally:
+            repo.close()
+
+
+class TestScopeDiagnostics:
+    def test_all_scope_ids_covers_five_tables_and_list_scopes_unchanged(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            now = time.time()
+            repo.upsert_memory(_memory("m1", scope="sc_mem"))
+            repo.get_or_create_element("sc_elem", "张三", "person", now)
+            repo.upsert_impression("sc_imp", "李四", 0.6, "可靠", now)
+            repo.upsert_session(Session(id="s_sess", scope_id="sc_sess", topic="t",
+                                        created_at=now, updated_at=now))
+            repo.append_raw("sc_raw", "旧群消息", "u1", "甲", now)
+            repo.upsert_memory(_memory("m_def", scope="default"))
+            assert repo.all_scope_ids() == {
+                "sc_mem", "sc_elem", "sc_imp", "sc_sess", "sc_raw", "default",
+            }
+            # list_scopes 保持原有语义：仅 memories/elements/impressions 并集
+            assert set(repo.list_scopes()) == {"sc_mem", "sc_elem", "sc_imp", "default"}
+            assert "sc_sess" not in repo.list_scopes()
+            assert "sc_raw" not in repo.list_scopes()
+        finally:
+            repo.close()
+
 
 class TestMetaAndStats:
     def test_meta_roundtrip(self, tmp_path):
@@ -272,8 +481,15 @@ class TestMetaAndStats:
             repo.set_meta("k1", "1")
             assert repo.get_meta("k1") == "1"
             assert repo.get_meta("missing", "d") == "d"
-            repo.delete_meta("k1")
-            assert repo.get_meta("k1") == ""
+        finally:
+            repo.close()
+
+    def test_unused_meta_keys_not_written(self, tmp_path):
+        repo = repo_mod.MemoryRepository(str(tmp_path / "t.db"))
+        try:
+            keys = {row["key"] for row in repo._query("SELECT key FROM meta")}
+            assert "schema_version" not in keys
+            assert "fts_enabled" not in keys
         finally:
             repo.close()
 

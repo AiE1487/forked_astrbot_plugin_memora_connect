@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-import time
 import uuid
 
 from ..domain.models import (
@@ -33,30 +32,45 @@ def new_id(prefix: str) -> str:
 class MemoryRepository:
     """Memora v2 记忆仓储（每个插件实例一份，绑定一个数据库文件）。"""
 
-    def __init__(self, db_path: str, *,
-                 raw_cap: int = 200,
-                 created_at: float | None = None):
+    def __init__(self, db_path: str, *, raw_cap: int = 200):
         self.db_path = str(db_path)
         self.raw_cap = max(50, int(raw_cap))
         self.fts_enabled = False
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
-        init_ts = time.time() if created_at is None else created_at
-        self._open(init_ts)
+        self._open()
 
-    def _open(self, now: float) -> None:
+    def _open(self) -> None:
         with self._lock:
             self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
-            self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.isolation_level = None  # 手动管理事务
             fts_before = schema.has_fts(self._conn)
             schema.apply_schema(self._conn)
             self.fts_enabled = schema.has_fts(self._conn)
-            if not fts_before and self.fts_enabled:
+            if self._needs_fts_rebuild(fts_before):
                 self._rebuild_fts()
+
+    def _needs_fts_rebuild(self, fts_before: bool) -> bool:
+        """判断 FTS 索引是否需要从 memories 全量重建。"""
+        if not self.fts_enabled:
+            return False
+        if not fts_before:
+            return True
+        try:
+            mem_rows = self._query("SELECT COUNT(*) AS n FROM memories")
+            fts_rows = self._query("SELECT COUNT(*) AS n FROM memories_fts")
+            fts_distinct = self._query(
+                "SELECT COUNT(*) AS n FROM (SELECT DISTINCT mem_id FROM memories_fts)"
+            )
+        except sqlite3.Error:
+            return True
+        mem_count = int(mem_rows[0]["n"])
+        row_count = int(fts_rows[0]["n"])
+        distinct_count = int(fts_distinct[0]["n"])
+        return row_count != mem_count or distinct_count != mem_count
 
     def close(self) -> None:
         with self._lock:
@@ -102,10 +116,6 @@ class MemoryRepository:
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
         )
 
-    def delete_meta(self, key: str) -> bool:
-        cur = self._execute("DELETE FROM meta WHERE key = ?", (key,))
-        return cur.rowcount > 0
-
     def list_scopes(self) -> list[str]:
         """所有出现过数据的 scope_id（memories/elements/impressions 并集）。"""
         rows = self._query(
@@ -116,6 +126,19 @@ class MemoryRepository:
             """
         )
         return [r[0] or "" for r in rows]
+
+    def all_scope_ids(self) -> set[str]:
+        """五张表并集的全部非空 scope_id（含 sessions/raw_messages，诊断用）。"""
+        rows = self._query(
+            """
+            SELECT DISTINCT scope_id FROM memories
+            UNION SELECT DISTINCT scope_id FROM elements
+            UNION SELECT DISTINCT scope_id FROM impressions
+            UNION SELECT DISTINCT scope_id FROM sessions
+            UNION SELECT DISTINCT scope_id FROM raw_messages
+            """
+        )
+        return {r[0] for r in rows if r[0]}
 
     def upsert_memory(self, memory: Memory) -> None:
         self._execute(
@@ -188,19 +211,31 @@ class MemoryRepository:
         )
         return [self._row_to_memory(r) for r in rows]
 
+    @staticmethod
+    def _escape_like(term: str) -> str:
+        """转义 LIKE 通配符（\\ % _）。"""
+        return (
+            term.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+
     def search_memories_by_like(
         self,
         scope_id: str,
         term: str,
         limit: int = 50,
     ) -> list[Memory]:
+        pattern = f"%{self._escape_like(term)}%"
         rows = self._query(
             """
             SELECT * FROM memories
-            WHERE scope_id = ? AND (content LIKE ? OR details LIKE ?)
+            WHERE scope_id = ? AND (
+                content LIKE ? ESCAPE '\\' OR details LIKE ? ESCAPE '\\'
+            )
             ORDER BY created_at DESC LIMIT ?
             """,
-            (scope_id, f"%{term}%", f"%{term}%", max(1, limit)),
+            (scope_id, pattern, pattern, max(1, limit)),
         )
         return [self._row_to_memory(r) for r in rows]
 
@@ -266,12 +301,6 @@ class MemoryRepository:
         if content is not None and cur.rowcount:
             self._fts_replace(memory_id, content)
         return cur.rowcount > 0
-
-    def count_memories(self, scope_id: str = "") -> int:
-        rows = self._query(
-            "SELECT COUNT(*) AS n FROM memories WHERE scope_id = ?", (scope_id,)
-        )
-        return int(rows[0]["n"]) if rows else 0
 
     def _row_to_memory(self, row: sqlite3.Row) -> Memory:
         try:
@@ -426,6 +455,14 @@ class MemoryRepository:
             (memory_id, element_id, role),
         )
 
+    def replace_memory_elements(
+        self, memory_id: str, element_id: str | None, role: str = ""
+    ) -> None:
+        """替换记忆的要素链接：先清空旧链接，element_id 非空再链接新要素。"""
+        self._execute("DELETE FROM memory_elements WHERE memory_id = ?", (memory_id,))
+        if element_id:
+            self.link_memory_element(memory_id, element_id, role)
+
     def get_memory_elements(self, memory_id: str) -> list[tuple[Element, str]]:
         rows = self._query(
             """
@@ -453,16 +490,32 @@ class MemoryRepository:
             for r in rows
         ]
 
-    def get_element_memories(self, element_id: str, limit: int = 50) -> list[Memory]:
-        rows = self._query(
-            """
-            SELECT m.* FROM memory_elements me
-            JOIN memories m ON m.id = me.memory_id
-            WHERE me.element_id = ?
-            ORDER BY m.created_at DESC LIMIT ?
-            """,
-            (element_id, max(1, limit)),
-        )
+    def get_element_memories(
+        self,
+        element_id: str,
+        limit: int = 50,
+        scope_id: str | None = None,
+    ) -> list[Memory]:
+        if scope_id is None:
+            rows = self._query(
+                """
+                SELECT m.* FROM memory_elements me
+                JOIN memories m ON m.id = me.memory_id
+                WHERE me.element_id = ?
+                ORDER BY m.created_at DESC LIMIT ?
+                """,
+                (element_id, max(1, limit)),
+            )
+        else:
+            rows = self._query(
+                """
+                SELECT m.* FROM memory_elements me
+                JOIN memories m ON m.id = me.memory_id
+                WHERE me.element_id = ? AND m.scope_id = ?
+                ORDER BY m.created_at DESC LIMIT ?
+                """,
+                (element_id, scope_id, max(1, limit)),
+            )
         return [self._row_to_memory(r) for r in rows]
 
     @staticmethod
@@ -556,12 +609,13 @@ class MemoryRepository:
 
     def adjust_impression(self, scope_id: str, subject: str, delta: float,
                           now: float) -> float:
-        current = self.get_impression(scope_id, subject)
-        base = current.score if current else DEFAULT_IMPRESSION_SCORE
-        new_score = max(0.0, min(1.0, base + float(delta)))
-        summary = current.summary if current else ""
-        self.upsert_impression(scope_id, subject, new_score, summary, now)
-        return new_score
+        with self._lock:
+            current = self.get_impression(scope_id, subject)
+            base = current.score if current else DEFAULT_IMPRESSION_SCORE
+            new_score = max(0.0, min(1.0, base + float(delta)))
+            summary = current.summary if current else ""
+            self.upsert_impression(scope_id, subject, new_score, summary, now)
+            return new_score
 
     def get_impression(self, scope_id: str, subject: str) -> Impression | None:
         rows = self._query(
@@ -695,10 +749,6 @@ class MemoryRepository:
             )
         return sessions
 
-    def delete_session(self, session_id: str) -> bool:
-        cur = self._execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        return cur.rowcount > 0
-
     def append_raw(
         self,
         scope_id: str,
@@ -731,15 +781,50 @@ class MemoryRepository:
         )
 
     def list_raw(self, scope_id: str, limit: int = 200) -> list[dict]:
+        """返回最新 limit 条缓冲消息，按时间正序（seq ASC）。"""
         rows = self._query(
             """
             SELECT seq, content, sender_id, sender_name, ts
-            FROM raw_messages WHERE scope_id = ?
-            ORDER BY seq ASC LIMIT ?
+            FROM (
+                SELECT seq, content, sender_id, sender_name, ts
+                FROM raw_messages WHERE scope_id = ?
+                ORDER BY seq DESC LIMIT ?
+            )
+            ORDER BY seq ASC
             """,
             (scope_id, max(1, limit)),
         )
         return [dict(r) for r in rows]
+
+    def delete_raw_seqs(self, scope_id: str, seqs: list[int]) -> int:
+        """按 seq 精确删除已处理的缓冲消息，返回删除条数。"""
+        seq_list = [int(s) for s in seqs]
+        if not seq_list:
+            return 0
+        placeholders = ",".join("?" for _ in seq_list)
+        cur = self._execute(
+            f"DELETE FROM raw_messages WHERE scope_id = ? AND seq IN ({placeholders})",
+            (scope_id, *seq_list),
+        )
+        return int(cur.rowcount or 0)
+
+    def count_raw_before(self, scope_id: str, seq: int) -> int:
+        rows = self._query(
+            "SELECT COUNT(*) AS n FROM raw_messages WHERE scope_id = ? AND seq < ?",
+            (scope_id, int(seq)),
+        )
+        return int(rows[0]["n"]) if rows else 0
+
+    def raw_scope_last_ts(self) -> dict[str, float]:
+        """各 scope 在 raw_messages 中的最新消息时间戳。"""
+        rows = self._query(
+            "SELECT scope_id, MAX(ts) AS last_ts FROM raw_messages GROUP BY scope_id"
+        )
+        return {
+            r["scope_id"]: float(r["last_ts"])
+            for r in rows
+            if r["last_ts"] is not None
+        }
 
     def clear_raw(self, scope_id: str) -> None:
         self._execute("DELETE FROM raw_messages WHERE scope_id = ?", (scope_id,))

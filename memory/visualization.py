@@ -24,10 +24,10 @@ _CATEGORY_COLORS = {
 }
 
 
-def _element_stats(repo, elements) -> dict[str, dict[str, float]]:
+def _element_stats(repo, elements, scope_id: str) -> dict[str, dict[str, float]]:
     stats: dict[str, dict[str, float]] = {}
     for elem in elements:
-        mems = repo.get_element_memories(elem.id, limit=100)
+        mems = repo.get_element_memories(elem.id, limit=100, scope_id=scope_id)
         count = len(mems)
         strengths = [float(m.strength or 0.0) for m in mems]
         stats[elem.id] = {
@@ -48,7 +48,7 @@ def prepare_graph_data(
     elements = repo.list_elements(scope_id)
     if not elements:
         return {"error": _EMPTY_ERROR}
-    stats = _element_stats(repo, elements)
+    stats = _element_stats(repo, elements, scope_id)
     if not any(s["count"] for s in stats.values()):
         return {"error": _EMPTY_ERROR}
 
@@ -63,7 +63,8 @@ def prepare_graph_data(
         nodes_data.append(
             {
                 "id": elem.id,
-                "name": f"{elem.name}({cat_name})",
+                "name": elem.name,
+                "display_name": f"{elem.name}({cat_name})",
                 "count": st["count"],
                 "avg_strength": st["avg_strength"],
                 "max_strength": st["max_strength"],
@@ -77,6 +78,7 @@ def prepare_graph_data(
             continue
         edges_data.append(
             {
+                "id": f"{conn['from_element']}|{conn['to_element']}",
                 "from_element": conn["from_element"],
                 "to_element": conn["to_element"],
                 "strength": 1.0,
@@ -147,7 +149,7 @@ def generate_graph_image_sync(
     for node in data["nodes"]:
         G.add_node(
             node["id"],
-            name=node["name"],
+            name=node.get("display_name") or node["name"],
             count=node["count"],
             category=node["category"],
         )
@@ -163,16 +165,20 @@ def generate_graph_image_sync(
     colors = [_CATEGORY_COLORS.get(G.nodes[n].get("category", ""), "#95a5a6") for n in G.nodes()]
 
     fig, ax = plt.subplots(figsize=(14, 10), dpi=120)
-    nx.draw_networkx_edges(G, pos, ax=ax, alpha=0.35, edge_color="#7f8c8d", width=1.0)
-    nx.draw_networkx_nodes(G, pos, ax=ax, node_size=sizes, node_color=colors, alpha=0.9)
-    nx.draw_networkx_labels(G, pos, ax=ax, font_size=8)
-    ax.set_axis_off()
-    ax.set_title(f"Memora 记忆图谱 ({scope_id or 'default'})", fontsize=13)
-
-    os.makedirs(out_dir, exist_ok=True)
-    safe_scope = "".join(c for c in (scope_id or "default") if c.isalnum() or c in "-_") or "default"
-    out_path = os.path.join(out_dir, f"graph_{safe_scope}_{int(time.time())}.png")
     try:
+        nx.draw_networkx_edges(G, pos, ax=ax, alpha=0.35, edge_color="#7f8c8d", width=1.0)
+        nx.draw_networkx_nodes(G, pos, ax=ax, node_size=sizes, node_color=colors, alpha=0.9)
+        nx.draw_networkx_labels(
+            G, pos,
+            labels={n: G.nodes[n].get("name", n) for n in G.nodes()},
+            ax=ax, font_size=8,
+        )
+        ax.set_axis_off()
+        ax.set_title(f"Memora 记忆图谱 ({scope_id or 'default'})", fontsize=13)
+
+        os.makedirs(out_dir, exist_ok=True)
+        safe_scope = "".join(c for c in (scope_id or "default") if c.isalnum() or c in "-_") or "default"
+        out_path = os.path.join(out_dir, f"graph_{safe_scope}_{int(time.time())}.png")
         fig.savefig(out_path, bbox_inches="tight")
     finally:
         plt.close(fig)

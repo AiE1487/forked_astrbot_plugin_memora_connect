@@ -13,8 +13,6 @@ import re
 import time
 from dataclasses import dataclass
 
-from .models import CATEGORY_NAMES
-
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-zA-Z0-9_]+")
 
 
@@ -70,10 +68,11 @@ def short_terms(query: str) -> list[str]:
 
 
 def kw_overlap(terms: list[str], content: str) -> float:
-    """query term 命中记忆内容比例（0~1）。"""
+    """query term 命中记忆内容比例（0~1，ASCII 大小写不敏感）。"""
     if not terms:
         return 0.0
-    hit = sum(1 for t in terms if t and t in content)
+    content_cf = (content or "").casefold()
+    hit = sum(1 for t in terms if t and t.casefold() in content_cf)
     return hit / len(terms)
 
 
@@ -133,7 +132,12 @@ def fuse_candidates(
     for cand in candidates.values():
         base = (kw_w * cand.kw_score + emb_w * cand.emb_score +
                 graph_w * cand.graph_score)
-        strength = max(0.05, min(1.0, float(getattr(cand.memory, "strength", 1.0) or 1.0)))
+        raw_strength = getattr(cand.memory, "strength", None)
+        try:
+            strength = 1.0 if raw_strength is None else float(raw_strength)
+        except (TypeError, ValueError):
+            strength = 1.0
+        strength = max(0.05, min(1.0, strength))
         score = base * recency_factor(now, cand.memory.created_at, half_life_hours) * strength
         if score >= threshold:
             cand.adapter_score = score  # type: ignore[attr-defined]
@@ -175,6 +179,8 @@ def build_analysis_prompt(
     completed_summaries: list[str],
     messages: list[dict],
     persona_text: str,
+    max_session_rounds: int = 5,
+    max_completed_sessions: int = 5,
 ) -> str:
     """构造记忆形成 LLM 的 prompt（JSON 输出契约见 formation.parse_analysis）。"""
     lines: list[str] = []
@@ -195,7 +201,8 @@ def build_analysis_prompt(
             )
     if completed_summaries:
         lines.append("最近已完成的会话摘要：")
-        for s in completed_summaries[-5:]:
+        # 上游按 updated_at DESC 传入（最新在前），取前缀即最近 N 条
+        for s in completed_summaries[: max(0, max_completed_sessions)]:
             lines.append(f"- {s}")
     lines.append("新消息（带索引）：")
     for m in messages:
@@ -225,12 +232,52 @@ def build_analysis_prompt(
 }]}
 规则：
 - memory.content 必须是脱离当次对话也能看懂的一句话记忆。
+"""
+        f"- 会话 rounds 达到或超过 max_session_rounds（当前为 {max_session_rounds}）"
+        "时必须输出 status='completed' 并提供 summary 与 memory。"
+        """
 - 只有 status=completed 的会话才生成 memory/summary。
 - relations 只写你确认存在且值得记的关系；不要为了关联而编造。
 - elements 的 category 从 person/object/place/action/trait 中选择。
 """
     )
     return "\n".join(lines)
+
+
+def _strip_trailing_commas_outside_strings(text: str) -> str:
+    """删除 JSON 字符串字面量之外的尾逗号（`,}` / `,]`），不触碰字符串内容。"""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+        elif ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+            out.append(ch)
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def parse_analysis(raw: str) -> dict | None:
@@ -243,7 +290,7 @@ def parse_analysis(raw: str) -> dict | None:
     if start == -1 or end <= start:
         return None
     candidate = text[start : end + 1]
-    for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+    for attempt in (candidate, _strip_trailing_commas_outside_strings(candidate)):
         try:
             data = json.loads(attempt)
         except (TypeError, ValueError):
@@ -270,7 +317,7 @@ def build_injection_text(
         blocks.append(f"【待回应】{open_questions}")
     if memories:
         mem_lines = ["【相关记忆】"]
-        for i, cand in enumerate(memories[:5], 1):
+        for i, cand in enumerate(memories, 1):
             mem = cand.memory if hasattr(cand, "memory") else cand
             time_str = ""
             ts = getattr(mem, "created_at", None)

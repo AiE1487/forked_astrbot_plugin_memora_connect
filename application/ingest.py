@@ -20,7 +20,7 @@ class IngestService:
         self.exclude_keywords = [k for k in (exclude_keywords or []) if k]
         self.flush_threshold = max(1, int(flush_threshold))
         self.idle_seconds = max(1.0, float(idle_seconds))
-        # 内存态；重启后由下一条消息重建
+        # 内存态；重启后由 raw_messages 中的 ts 恢复空闲判断
         self._last_activity: dict[str, float] = {}
 
     def is_blocked(self, text: str) -> bool:
@@ -38,7 +38,11 @@ class IngestService:
         sender_name: str,
         ts: float | None = None,
     ) -> bool:
-        """写入环形缓冲；返回是否应立即触发 flush（达到条数阈值）。"""
+        """写入环形缓冲；返回是否应触发 flush（缓冲条数 ≥ 阈值）。
+
+        达到阈值后会持续返回 True，由调用方（main 的 in-flight 标记）去重，
+        避免每条新消息都重复排队 flush。
+        """
         content = (content or "").strip()
         if not content:
             return False
@@ -51,10 +55,16 @@ class IngestService:
         return self.repo.count_raw(scope_id)
 
     def scopes_due_flush(self, now: float | None = None) -> list[str]:
-        """沉默超时的 scope（有缓冲且距最后一条消息 ≥ idle_seconds）。"""
+        """沉默超时的 scope（有缓冲且距最后一条消息 ≥ idle_seconds）。
+
+        以数据库中各 scope 最新消息时间为基线，重启/热重载后仍能识别积压。
+        """
         now = now if now is not None else time.time()
         due: list[str] = []
-        for scope, last_ts in list(self._last_activity.items()):
+        for scope, db_last_ts in self.repo.raw_scope_last_ts().items():
+            last_ts = max(
+                float(db_last_ts or 0.0), self._last_activity.get(scope, 0.0)
+            )
             if now - last_ts >= self.idle_seconds and self.repo.count_raw(scope) > 0:
                 due.append(scope)
         return due

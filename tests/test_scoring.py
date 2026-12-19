@@ -78,6 +78,10 @@ class TestKwOverlap:
         assert scoring.kw_overlap(["火锅", "游戏"], "吃了火锅没看电影") == 0.5
         assert scoring.kw_overlap([], "任意") == 0.0
 
+    def test_case_insensitive_ascii(self):
+        assert scoring.kw_overlap(["cat"], "Cat food") == 1.0
+        assert scoring.kw_overlap(["PYTHON"], "learning python") == 1.0
+
 
 class TestRecency:
     def test_half_life_halving(self):
@@ -135,6 +139,21 @@ class TestFuseCandidates:
         # 权重全 0 时按 1 归一，不炸不出空
         assert len(out) == 1
 
+    def test_zero_strength_uses_floor_not_default(self):
+        now = time.time()
+        out = scoring.fuse_candidates(
+            {"z": self._cand("z", kw=1.0, strength=0.0)}, {"kw": 1.0}, now, 24, 0.0, 5
+        )
+        assert len(out) == 1
+        # strength=0.0 走 0.05 下限，而不是被 or 1.0 替换成默认 1.0
+        assert math.isclose(out[0].adapter_score, 0.05, rel_tol=1e-6)
+
+        missing = scoring.fuse_candidates(
+            {"n": self._cand("n", kw=1.0, strength=None)}, {"kw": 1.0}, now, 24, 0.0, 5
+        )
+        assert len(missing) == 1
+        assert math.isclose(missing[0].adapter_score, 1.0, rel_tol=1e-6)
+
 
 class TestFindMentioned:
     def test_exact_and_partial(self):
@@ -165,6 +184,25 @@ class TestParseAnalysis:
         assert scoring.parse_analysis(raw)["sessions"][0]["topic"] == "t"
         assert scoring.parse_analysis("完全不是 JSON") is None
         assert scoring.parse_analysis("") is None
+
+    def test_trailing_comma_regex_does_not_touch_strings(self):
+        raw = '{"sessions": [{"topic": "用户写代码常犯,} 尾逗号错误",}]}'
+        data = scoring.parse_analysis(raw)
+        assert data["sessions"][0]["topic"] == "用户写代码常犯,} 尾逗号错误"
+
+        raw_bracket = '{"sessions": [{"topic": "数组写法 , ] 结束",}]}'
+        assert scoring.parse_analysis(raw_bracket)["sessions"][0]["topic"] == "数组写法 , ] 结束"
+
+        raw_escape = '{"sessions": [{"topic": "他说 \\"逗号,} 不算\\" 结束",}]}'
+        assert scoring.parse_analysis(raw_escape)["sessions"][0]["topic"] == '他说 "逗号,} 不算" 结束'
+
+        assert scoring.parse_analysis('{"sessions": [],}') == {"sessions": []}
+        import json as _json
+
+        assert _json.loads(
+            scoring._strip_trailing_commas_outside_strings('{"a": 1,}')
+        ) == {"a": 1}
+        assert scoring.parse_analysis("完全不是 JSON") is None
 
 
 class TestPromptAndInjection:
@@ -198,7 +236,34 @@ class TestPromptAndInjection:
         text2 = scoring.build_injection_text([cand2], "", "", "", "张三")
         assert "我记得：" in text2
 
-    def test_injection_caps_at_5(self):
+    def test_injection_renders_all_passed_memories(self):
         cands = [scoring.RecallCandidate(memory=_mem(f"m{i}", f"记忆{i}")) for i in range(8)]
         text = scoring.build_injection_text(cands, "", "", "", "")
-        assert "记忆4" in text and "记忆5" not in text
+        for i in range(8):
+            assert f"记忆{i}" in text
+
+    def test_prompt_mentions_max_session_rounds(self):
+        prompt = scoring.build_analysis_prompt(
+            {}, [], [], [], "", max_session_rounds=7
+        )
+        assert "max_session_rounds" in prompt
+        assert "当前为 7" in prompt
+        assert "status='completed'" in prompt and "summary" in prompt and "memory" in prompt
+
+    def test_completed_summaries_uses_newest_and_limit(self):
+        summaries = [f"S-newest{i}" for i in range(1, 6)] + [
+            f"S-older{i}" for i in range(6, 11)
+        ]
+        prompt = scoring.build_analysis_prompt({}, [], summaries, [], "")
+        for i in range(1, 6):
+            assert f"S-newest{i}" in prompt
+        for i in range(6, 11):
+            assert f"S-older{i}" not in prompt
+
+        prompt7 = scoring.build_analysis_prompt(
+            {}, [], summaries, [], "", max_completed_sessions=7
+        )
+        for label in [f"S-newest{i}" for i in range(1, 6)] + ["S-older6", "S-older7"]:
+            assert label in prompt7
+        for i in range(8, 11):
+            assert f"S-older{i}" not in prompt7

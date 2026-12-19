@@ -20,7 +20,7 @@ from ..domain.models import CATEGORIES, Memory, Session
 from .repository import MemoryRepository
 
 GROUP_DB_PREFIX = "memory_group_"
-LEGACY_IMPRINT_RE = re.compile(r"^Imprint:(.*?):(.+)$")
+LEGACY_IMPRINT_RE = re.compile(r"^Imprint:(pm:[^:]+|private:[^:]+|[^:]*):(.+)$")
 
 
 def map_scope(raw: str) -> str:
@@ -46,13 +46,13 @@ def discover_v1_dbs(data_dir: str) -> list[tuple[str, str]]:
     for name in sorted(os.listdir(data_dir)):
         if not name.endswith(".db"):
             continue
+        if name.endswith(("_embeddings.db", "_pre_element_migration_backup.db")):
+            continue
         if name.startswith(GROUP_DB_PREFIX):
             gid = name[len(GROUP_DB_PREFIX) : -len(".db")].lstrip("_")
             result.append((os.path.join(data_dir, name), f"file:{gid}"))
         elif name == "memory.db":
             result.append((os.path.join(data_dir, name), "column"))
-        elif name.endswith(".db_embeddings"):
-            continue
     return result
 
 
@@ -85,8 +85,8 @@ def _scope_of_row(scope_source: str, raw_gid) -> str:
 
 
 def _load_old_elements(conn, tables, scope_source, repo: MemoryRepository, now):
-    """旧 elements 表 → 新 elements。返回 old_id → (new_element_id, scope)。"""
-    mapping: dict[str, tuple[str, str]] = {}
+    """旧 elements 表 → 新 elements。返回 old_id → 新要素信息（含 scope）。"""
+    mapping: dict[str, dict[str, str]] = {}
     if "elements" not in tables:
         return mapping
     ecols = _columns(conn, "elements")
@@ -106,13 +106,18 @@ def _load_old_elements(conn, tables, scope_source, repo: MemoryRepository, now):
         elem = repo.get_or_create_element(
             scope, name, _map_category(r["category"]), now
         )
-        mapping[str(old_id)] = (elem.id, scope)
+        mapping[str(old_id)] = {
+            "element_id": elem.id,
+            "scope": scope,
+            "name": elem.name,
+            "category": elem.category,
+        }
     return mapping
 
 
 def _load_old_concepts(conn, tables, scope_source, repo: MemoryRepository, now):
-    """旧 concepts → person/trait elements；Imprint 型同时写默认印象。"""
-    mapping: dict[str, tuple[str, str]] = {}
+    """旧 concepts → 映射信息；Imprint 建 person + 默认印象，普通 concept 延迟建 trait。"""
+    mapping: dict[str, dict[str, str]] = {}
     if "concepts" not in tables:
         return mapping
     for r in conn.execute("SELECT id, name FROM concepts"):
@@ -127,12 +132,15 @@ def _load_old_concepts(conn, tables, scope_source, repo: MemoryRepository, now):
             elem = repo.get_or_create_element(scope, person, "person", now)
             if not repo.get_impression(scope, person):
                 repo.upsert_impression(scope, person, 0.5, "", now)
-            mapping[concept_id] = (elem.id, scope)
+            mapping[concept_id] = {
+                "kind": "imprint",
+                "element_id": elem.id,
+                "scope": scope,
+                "name": person,
+            }
             continue
-        scope = _scope_of_row(scope_source, "")
         primary = name.split("，")[0].split(",")[0].strip() or name
-        elem = repo.get_or_create_element(scope, primary, "trait", now)
-        mapping[concept_id] = (elem.id, scope)
+        mapping[concept_id] = {"kind": "trait", "name": primary}
     return mapping
 
 
@@ -144,17 +152,27 @@ def _load_old_memories(conn, tables, scope_source, repo: MemoryRepository, now,
     has_impression_links = "element_memories" in tables
     for r in conn.execute("SELECT * FROM memories"):
         try:
-            mem_id = str(r["id"]).strip()
-            content = str(r["content"] or "").strip()
-            details = str(r["details"] or "")
-            emotion = str(r["emotion"] or "")
-            raw_gid = r["group_id"] if "group_id" in mcols else ""
+            raw_id = r["id"] if "id" in mcols else None
+            raw_content = r["content"] if "content" in mcols else None
+            if raw_id is None or raw_content is None:
+                continue
+            mem_id = str(raw_id).strip()
+            content = str(raw_content).strip()
+            if not mem_id:
+                continue
+            details = str((r["details"] if "details" in mcols else "") or "")
+            emotion = str((r["emotion"] if "emotion" in mcols else "") or "")
+            raw_gid = (r["group_id"] if "group_id" in mcols else "") or ""
             scope = _scope_of_row(scope_source, raw_gid)
-            strength = float(r["strength"] or 1.0)
-            created_at = float(r["created_at"] or now)
-            last_accessed = float(r["last_accessed"] or created_at)
-            access_count = int(r["access_count"] or 0)
-        except (KeyError, TypeError, ValueError):
+            raw_strength = r["strength"] if "strength" in mcols else None
+            strength = 1.0 if raw_strength is None else float(raw_strength)
+            raw_created = r["created_at"] if "created_at" in mcols else None
+            created_at = now if raw_created is None else float(raw_created)
+            raw_last = r["last_accessed"] if "last_accessed" in mcols else None
+            last_accessed = created_at if raw_last is None else float(raw_last)
+            raw_count = r["access_count"] if "access_count" in mcols else None
+            access_count = 0 if raw_count is None else int(raw_count)
+        except (KeyError, TypeError, ValueError, IndexError):
             continue
 
         participants: list[str] = []
@@ -178,8 +196,16 @@ def _load_old_memories(conn, tables, scope_source, repo: MemoryRepository, now,
                 (mem_id,),
             ):
                 target = element_map.get(str(lr["element_id"]))
-                if target:
-                    links.append((target[0], str(lr["role"] or "")))
+                if not target:
+                    continue
+                if target["scope"] == scope:
+                    elem_id = target["element_id"]
+                else:
+                    elem = repo.get_or_create_element(
+                        scope, target["name"], target["category"], now
+                    )
+                    elem_id = elem.id
+                links.append((elem_id, str(lr["role"] or "")))
 
         is_impression = emotion == "印象" and any(
             role in ("impression", "subject") for _, role in links
@@ -231,34 +257,66 @@ def _load_old_memories(conn, tables, scope_source, repo: MemoryRepository, now,
             "concept_id" in mcols and r["concept_id"]
         ) else None
         if legacy_cid and legacy_cid in concept_map:
-            repo.link_memory_element(memory.id, concept_map[legacy_cid][0], "")
+            info = concept_map[legacy_cid]
+            if info["kind"] == "imprint":
+                if info["scope"] == scope:
+                    repo.link_memory_element(memory.id, info["element_id"], "")
+            else:
+                elem = repo.get_or_create_element(
+                    scope, info["name"], "trait", now
+                )
+                repo.link_memory_element(memory.id, elem.id, "")
         count += 1
     return count
 
 
 def _load_open_topics(conn, tables, scope_source, repo: MemoryRepository, now,
                       retention_days: int, stats: dict[str, int]) -> None:
-    """旧 open_topics → v2 sessions(open_question)，过期的直接舍弃。"""
+    """旧 open_topics → v2 sessions(open_question)，已闭合/过期的直接舍弃。"""
     if "open_topics" not in tables:
         return
     ocols = _columns(conn, "open_topics")
-    cutoff_date = now - max(1, retention_days) * 86400
+    cutoff = now - max(1, retention_days) * 86400
     for r in conn.execute("SELECT * FROM open_topics"):
-        try:
-            created_at = float(r["created_at"] or 0) or now
-        except (TypeError, ValueError):
-            created_at = now
-        if created_at < cutoff_date:
+        if "resolved" in ocols:
+            try:
+                if int(r["resolved"] or 0) != 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        raw_time = None
+        for time_col in ("asked_at", "created_at"):
+            if time_col in ocols and r[time_col] is not None:
+                raw_time = r[time_col]
+                break
+        if raw_time is None:
+            asked_at = now
+        else:
+            try:
+                asked_at = float(raw_time)
+            except (TypeError, ValueError):
+                asked_at = now
+        if asked_at < cutoff:
             continue
-        row_id = str(r["id"]) if "id" in ocols and r["id"] is not None else None
-        if not row_id:
-            continue
-        topic = str(r["topic"] or r["question"] or "").strip() or "未闭合话题"
-        raw_gid = r["group_id"] if "group_id" in ocols else ""
+        topic = ""
+        if "question" in ocols:
+            topic = str(r["question"] or "").strip()
+        if not topic and "topic" in ocols:
+            topic = str(r["topic"] or "").strip()
+        topic = topic or "未闭合话题"
+        raw_gid = (r["group_id"] if "group_id" in ocols else "") or ""
         scope = _scope_of_row(scope_source, raw_gid)
         summary = ""
-        if "summary" in ocols:
+        if "context" in ocols:
+            summary = str(r["context"] or "")
+        elif "summary" in ocols:
             summary = str(r["summary"] or "")
+        raw_tid = r["topic_id"] if "topic_id" in ocols else None
+        if raw_tid is None or str(raw_tid).strip() == "":
+            raw_tid = r["id"] if "id" in ocols else None
+        if raw_tid is None or str(raw_tid).strip() == "":
+            continue
+        row_id = str(raw_tid).strip()
         stats["sessions"] += 1
         repo.upsert_session(
             Session(
@@ -267,8 +325,8 @@ def _load_open_topics(conn, tables, scope_source, repo: MemoryRepository, now,
                 topic=topic,
                 status="open_question",
                 summary=summary,
-                created_at=created_at,
-                updated_at=now,
+                created_at=asked_at,
+                updated_at=asked_at,
             )
         )
 
@@ -299,5 +357,4 @@ def migrate_v1(data_dir: str, repo: MemoryRepository,
         finally:
             conn.close()
     repo.set_meta("v1_migrated", "1")
-    repo.set_meta("v1_migrated_at", str(int(now)))
     return stats

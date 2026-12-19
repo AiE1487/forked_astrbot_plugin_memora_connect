@@ -28,7 +28,7 @@
   "enable_embedding_recall": {
     "description": "语义召回",
     "type": "bool",
-    "hint": "按语义相似度召回记忆；需配置嵌入提供商，未配置时自动跳过",
+    "hint": "按语义相似度召回记忆；留空自动使用第一个已启用的嵌入提供商，仅在没有可用嵌入提供商或匹配失败/计算失败时跳过",
     "default": false
   },
   "recall_weight_keyword": {
@@ -106,14 +106,16 @@
   "llm_provider": {
     "description": "整理记忆用 LLM",
     "type": "string",
-    "hint": "填提供商 ID；留空使用当前默认提供商",
-    "default": ""
+    "hint": "下拉选择对话模型；留空使用当前默认对话模型；旧配置值按实例 ID、源 ID、适配器 type/provider/model 等可读取字段兼容匹配，匹配不到时告警并回退默认对话模型",
+    "default": "",
+    "_special": "select_provider"
   },
   "embedding_provider": {
-    "description": "语义召回用嵌入",
+    "description": "语义召回用嵌入模型",
     "type": "string",
-    "hint": "填提供商 ID；留空使用当前默认提供商",
-    "default": ""
+    "hint": "下拉选择嵌入模型；留空自动使用第一个已启用的嵌入提供商，没有则跳过语义召回；旧配置值按实例 ID、源 ID、适配器 type/provider/model 等可读取字段兼容匹配，匹配不到时告警并跳过语义召回",
+    "default": "",
+    "_special": "select_provider_embedding"
   },
   "exclude_keywords": {
     "description": "排除关键词",

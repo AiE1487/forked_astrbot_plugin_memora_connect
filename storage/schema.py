@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 2
-
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -100,10 +98,14 @@ CREATE INDEX IF NOT EXISTS idx_raw_messages_scope
 def _try_create_fts(conn: sqlite3.Connection) -> bool:
     """创建 FTS5 trigram 检索表；返回是否可用（缺失时仓储降级 LIKE）。"""
     try:
-        conn.execute("DROP TABLE IF EXISTS memories_fts")
+        conn.execute("SELECT 1 FROM memories_fts LIMIT 1")
+        return True
+    except sqlite3.Error:
+        pass
+    try:
         conn.execute(
             """
-            CREATE VIRTUAL TABLE memories_fts USING fts5 (
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5 (
                 mem_id UNINDEXED,
                 content,
                 tokenize='trigram'
@@ -127,15 +129,7 @@ def has_fts(conn: sqlite3.Connection) -> bool:
 
 
 def apply_schema(conn: sqlite3.Connection) -> None:
-    """创建全部表/索引/FTS，并写入 schema_version（幂等）。"""
+    """创建全部表/索引/FTS（幂等）。"""
     conn.executescript(SCHEMA_SQL)
-    fts_ok = _try_create_fts(conn)
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
-        (str(SCHEMA_VERSION),),
-    )
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('fts_enabled', ?)",
-        ("1" if fts_ok else "0",),
-    )
+    _try_create_fts(conn)
     conn.commit()

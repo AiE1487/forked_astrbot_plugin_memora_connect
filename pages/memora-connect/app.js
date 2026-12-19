@@ -25,6 +25,25 @@ async function ensureBridge() {
   return _bridge;
 }
 
+/* HTML / 内联事件字符串转义，避免引号截断属性或注入标记 */
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeInlineJsString(value) {
+  const escaped = String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/'/g, "\\'");
+  return escapeHtml(escaped);
+}
+
 /* API Service — 通过 bridge SDK 调用后端，鉴权由 Dashboard 接管 */
 const API = {
   async get(endpoint, params = {}) {
@@ -44,8 +63,7 @@ const Store = {
   memories: [],
   impressions: [],
   graphData: { nodes: [], edges: [] },
-  selectedNodeId: null,
-  selectedEdgeId: null,
+  _loadSeq: 0,
 
   async init() {
     await this.loadGroups();
@@ -58,32 +76,60 @@ const Store = {
   },
 
   async loadAll() {
+    const group = this.group;
+    const seq = ++this._loadSeq;
+    const isCurrent = () => seq === this._loadSeq && group === this.group;
+
     // Load Graph
     try {
-      this.graphData = await API.get('graph', { group_id: this.group });
-      Graph.render(this.graphData);
-    } catch (e) { console.error("Graph load failed", e); }
+      const gData = await API.get('graph', { group_id: group });
+      if (!isCurrent()) return;
+      if (gData && gData.error) {
+        this.graphData = { nodes: [], edges: [] };
+        Graph.clear();
+      } else {
+        this.graphData = gData;
+        Graph.render(this.graphData);
+      }
+    } catch (e) {
+      if (!isCurrent()) return;
+      console.error("Graph load failed", e);
+      this.graphData = { nodes: [], edges: [] };
+      Graph.clear();
+    }
 
     // Load Concepts
     try {
-      const cData = await API.get('concepts', { group_id: this.group });
+      const cData = await API.get('concepts', { group_id: group });
+      if (!isCurrent()) return;
       this.concepts = cData.concepts || [];
       UI.renderConcepts(this.concepts);
-    } catch (e) { console.error("Concepts load failed", e); }
+    } catch (e) {
+      if (!isCurrent()) return;
+      console.error("Concepts load failed", e);
+    }
 
     // Load Memories (Recent)
     try {
-      const mData = await API.get('memories', { group_id: this.group });
+      const mData = await API.get('memories', { group_id: group });
+      if (!isCurrent()) return;
       this.memories = mData.memories || [];
       UI.renderMemories(this.memories);
-    } catch (e) { console.error("Memories load failed", e); }
+    } catch (e) {
+      if (!isCurrent()) return;
+      console.error("Memories load failed", e);
+    }
 
     // Load Impressions
     try {
-      const iData = await API.get('impressions', { group_id: this.group });
+      const iData = await API.get('impressions', { group_id: group });
+      if (!isCurrent()) return;
       this.impressions = iData.people || [];
       UI.renderImpressions(this.impressions);
-    } catch (e) { console.error("Impressions load failed", e); }
+    } catch (e) {
+      if (!isCurrent()) return;
+      console.error("Impressions load failed", e);
+    }
   }
 };
 
@@ -147,22 +193,16 @@ const Graph = {
   bindEvents() {
     this.cy.on('tap', 'node', e => {
       const node = e.target;
-      Store.selectedNodeId = node.id();
-      Store.selectedEdgeId = null;
       UI.showConceptPanel(node.id(), node.data('name'));
     });
 
     this.cy.on('tap', 'edge', e => {
       const edge = e.target;
-      Store.selectedEdgeId = edge.id();
-      Store.selectedNodeId = null;
       UI.showConnectionPanel(edge.id(), edge.data());
     });
 
     this.cy.on('tap', e => {
       if (e.target === this.cy) {
-        Store.selectedNodeId = null;
-        Store.selectedEdgeId = null;
         UI.hidePanel();
         UI.hideContextMenu();
       }
@@ -181,11 +221,15 @@ const Graph = {
 
   render(data) {
     const nodes = data.nodes.map(n => ({
-      data: { id: n.id, name: n.name, label: `${n.name}\n(${n.count})` }
+      data: {
+        id: n.id,
+        name: n.name,
+        label: `${n.display_name || n.name}\n(${n.count})`
+      }
     }));
     const edges = data.edges.map(e => ({
       data: {
-        id: e.id,
+        id: e.id || `${e.from_element}|${e.to_element}`,
         source: e.from_element,
         target: e.to_element,
         weight: e.strength.toFixed(2),
@@ -196,6 +240,10 @@ const Graph = {
     this.cy.elements().remove();
     this.cy.add({ nodes, edges });
     this.cy.layout(this.layoutConfig).run();
+  },
+
+  clear() {
+    if (this.cy) this.cy.elements().remove();
   },
 
   center() {
@@ -362,26 +410,26 @@ const UI = {
 
     const content = `
       <div class="flex-col">
-        <label class="text-sm">ID: ${id}</label>
+        <label class="text-sm">ID: ${escapeHtml(id)}</label>
         <label>名称</label>
-        <input type="text" id="editConceptName" value="${name}">
+        <input type="text" id="editConceptName" value="${escapeHtml(name)}">
         <div class="mt-2">
             <label class="section-title">记忆列表 (${mems.length})</label>
             <div class="list-group mt-2">
                 ${mems.map(m => `
-                    <div class="card p-2 text-sm" onclick="UI.showMemoryPanel({id:'${m.id}', content:'${m.content.replace(/'/g,"\\'").replace(/\n/g," ")}', strength:${m.strength}, details:'${(m.details||"").replace(/'/g,"\\'")}', element_id:'${id}'}, true)">
-                        ${m.content}
+                    <div class="card p-2 text-sm" onclick="UI.showMemoryPanel({id:'${escapeInlineJsString(m.id)}', content:'${escapeInlineJsString(m.content)}', strength:${m.strength}, details:'${escapeInlineJsString(m.details || "")}', emotion:'${escapeInlineJsString(m.emotion || '')}', element_id:'${escapeInlineJsString(id)}'}, true)">
+                        ${escapeHtml(m.content)}
                     </div>
                 `).join('')}
             </div>
-            <button class="mt-2 full-width secondary" onclick="UI.showMemoryPanel({element_id:'${id}'}, false)">+ 添加记忆</button>
+            <button class="mt-2 full-width secondary" onclick="UI.showMemoryPanel({element_id:'${escapeInlineJsString(id)}'}, false)">+ 添加记忆</button>
         </div>
       </div>
     `;
 
     const footer = `
-      <button class="danger" onclick="App.deleteConcept('${id}')">删除概念</button>
-      <button onclick="App.updateConcept('${id}')">保存修改</button>
+      <button class="danger" onclick="App.deleteConcept('${escapeInlineJsString(id)}')">删除概念</button>
+      <button onclick="App.updateConcept('${escapeInlineJsString(id)}')">保存修改</button>
     `;
 
     this.showPanel('概念详情', content, footer);
@@ -391,32 +439,30 @@ const UI = {
       const content = `
         <div class="flex-col">
             <label>内容</label>
-            <textarea id="memContent" rows="3">${memory.content || ''}</textarea>
+            <textarea id="memContent" rows="3">${escapeHtml(memory.content || '')}</textarea>
 
             <label>细节</label>
-            <textarea id="memDetails" rows="2">${memory.details || ''}</textarea>
+            <textarea id="memDetails" rows="2">${escapeHtml(memory.details || '')}</textarea>
 
             <div class="flex-row">
                 <div class="flex-col full-width">
                     <label>强度 (0-1)</label>
-                    <input type="number" id="memStrength" step="0.1" min="0" max="1" value="${memory.strength || 1}">
+                    <input type="number" id="memStrength" step="0.1" min="0" max="1" value="${escapeHtml(memory.strength || 1)}">
                 </div>
                 <div class="flex-col full-width">
                     <label>情感</label>
-                    <input type="text" id="memEmotion" value="${memory.emotion || ''}">
+                    <input type="text" id="memEmotion" value="${escapeHtml(memory.emotion || '')}">
                 </div>
             </div>
 
             <label>元素ID</label>
-            <input type="text" id="memElementId" value="${memory.element_id || ''}">
-
-            <input type="hidden" id="memElementIdHidden" value="${memory.element_id || ''}">
+            <input type="text" id="memElementId" value="${escapeHtml(memory.element_id || '')}">
         </div>
       `;
 
       const footer = isEdit
-        ? `<button class="danger" onclick="App.deleteMemory('${memory.id}')">删除</button>
-           <button onclick="App.updateMemory('${memory.id}')">更新</button>`
+        ? `<button class="danger" onclick="App.deleteMemory('${escapeInlineJsString(memory.id)}')">删除</button>
+           <button onclick="App.updateMemory('${escapeInlineJsString(memory.id)}')">更新</button>`
         : `<button onclick="App.createMemory()">创建</button>`;
 
       this.showPanel(isEdit ? '编辑记忆' : '新建记忆', content, footer);
@@ -455,7 +501,7 @@ const UI = {
              <div class="card">
                  <label class="text-sm">摘要</label>
                  <div>${summary.summary || '无摘要'}</div>
-                 <div class="mt-2 text-sm">好感度: ${summary.score !== null ? summary.score.toFixed(2) : 'N/A'}</div>
+                 <div class="mt-2 text-sm">好感度: ${typeof summary.score === 'number' ? summary.score.toFixed(2) : 'N/A'}</div>
              </div>
 
              <div class="flex-row mt-2">
@@ -503,7 +549,7 @@ const UI = {
             <input type="text" id="connToId">
             <label>强度</label>
             <input type="number" id="newConnStrength" value="1.0" step="0.1">
-            <p class="text-sm">提示：您可以输入目标概念ID</p>
+            <p class="text-sm">提示：您可以输入目标概念 ID 或名称（新名称会创建新的 trait 概念）</p>
         </div>
       `;
       const footer = `<button onclick="App.createConnection('${fromId}')">连接</button>`;

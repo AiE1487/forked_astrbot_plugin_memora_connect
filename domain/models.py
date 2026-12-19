@@ -74,29 +74,6 @@ class Session:
     updated_at: float = field(default_factory=time.time)
 
 
-@dataclass
-class Message:
-    """raw_messages 缓冲中的一条原始消息。"""
-
-    seq: int
-    content: str
-    sender_id: str
-    sender_name: str
-    ts: float
-
-
-@dataclass
-class FormedElements:
-    """一次会话分析中提取的元素与关系（写给 storage 的形态）。"""
-
-    elements: list[dict] = field(default_factory=list)
-    relations: list[dict] = field(default_factory=list)
-
-
-def clamp01(value: float) -> float:
-    return max(0.0, min(1.0, float(value)))
-
-
 def score_verbal(score: float) -> str:
     """把 0~1 的好感度分数转成可注入的中文描述。"""
     if score >= 0.8:

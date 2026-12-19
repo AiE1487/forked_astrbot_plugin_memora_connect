@@ -6,6 +6,9 @@ Plugin Pages 后端 API。前端 pages/memora-connect/ 未改动，本文件保�
 from __future__ import annotations
 
 import asyncio
+import math
+import re
+import sqlite3
 import time
 from typing import Any
 
@@ -30,11 +33,25 @@ from ..memory.visualization import prepare_graph_data
 from ..storage.repository import MemoryRepository, new_id
 
 PLUGIN_NAME = "astrbot_plugin_memora_connect"
+_ELEMENT_ID_RE = re.compile(r"^elem_[0-9a-f]{16}$")
 
 
 def _scope_of(group_id: str) -> str:
     """Web 参数 group_id → scope_id（v1 的空串即默认空间）。"""
     return (group_id or "").strip() or "default"
+
+
+def _parse_strength(value: Any, default: float | None) -> float | None:
+    """解析并夹紧强度到 [0.05, 1.0]；None/空串返回 default，非法值抛 ValueError。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    try:
+        strength = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("invalid strength") from None
+    if not math.isfinite(strength):
+        raise ValueError("invalid strength")
+    return max(0.05, min(1.0, strength))
 
 
 class MemoryWebAPI:
@@ -135,10 +152,22 @@ class MemoryWebAPI:
     async def api_update_concept(self):
         body = await request.get_json()
         element_id = body.get("id")
+        elem = self.repo.get_element(element_id)
+        if elem is None:
+            return jsonify({"error": "element not found"}), 404
         new_name = (body.get("name") or "").strip()
         if not new_name:
             return jsonify({"error": "name required"}), 400
-        if self.repo.rename_element(element_id, new_name):
+        if new_name == elem.name:
+            return jsonify({"ok": True})
+        for other in self.repo.list_elements(elem.scope_id):
+            if other.name == new_name and other.id != elem.id:
+                return jsonify({"error": "name exists"}), 409
+        try:
+            renamed = self.repo.rename_element(element_id, new_name)
+        except sqlite3.IntegrityError:
+            return jsonify({"error": "name exists"}), 409
+        if renamed:
             return jsonify({"ok": True})
         return jsonify({"error": "element not found"}), 404
 
@@ -180,15 +209,25 @@ class MemoryWebAPI:
             return self._person_payload(scope, person)
 
         if element_id:
-            mems = self.repo.get_element_memories(element_id, limit=100)
+            elem = self.repo.get_element(element_id)
+            if elem is not None and elem.scope_id == scope:
+                mems = self.repo.get_element_memories(
+                    element_id, limit=100, scope_id=scope
+                )
+            else:
+                mems = []
         elif q:
             ids: list[str] = []
-            from ..domain.scoring import fts_match_clause, short_terms
+            from ..domain.scoring import extract_terms, fts_match_clause, short_terms
 
-            clause = fts_match_clause(q)
-            if clause:
-                ids.extend(self.repo.ids_from_fts(clause, scope))
-            for term in short_terms(q):
+            if self.repo.fts_enabled:
+                clause = fts_match_clause(q)
+                if clause:
+                    ids.extend(self.repo.ids_from_fts(clause, scope))
+                like_terms = short_terms(q)
+            else:
+                like_terms = extract_terms(q)
+            for term in like_terms:
                 ids.extend(
                     m.id for m in self.repo.search_memories_by_like(scope, term, limit=20)
                 )
@@ -198,8 +237,6 @@ class MemoryWebAPI:
         else:
             mems = self.repo.list_memories(scope, limit=200)
 
-        for m in mems:
-            self.repo.touch_memory(m.id, time.time())
         return jsonify({"memories": [self._memory_dict(m) for m in mems]})
 
     def _person_payload(self, scope: str, person: str):
@@ -222,7 +259,7 @@ class MemoryWebAPI:
                 break
         memories = []
         if elem is not None:
-            for m in self.repo.get_element_memories(elem.id, limit=50):
+            for m in self.repo.get_element_memories(elem.id, limit=50, scope_id=scope):
                 memories.append(
                     {
                         "content": m.content,
@@ -241,6 +278,16 @@ class MemoryWebAPI:
         content = (body.get("content") or "").strip()
         if not content:
             return jsonify({"error": "content required"}), 400
+        try:
+            strength = _parse_strength(body.get("strength"), 1.0)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        element_id = str(body.get("element_id") or "").strip()
+        linked_elem = None
+        if element_id:
+            linked_elem = self.repo.get_element(element_id)
+            if linked_elem is None or linked_elem.scope_id != scope:
+                return jsonify({"error": "element_id not found"}), 400
         now = time.time()
         memory = Memory(
             id=new_id("mem"),
@@ -248,11 +295,13 @@ class MemoryWebAPI:
             content=content,
             details=(body.get("details") or ""),
             emotion=(body.get("emotion") or ""),
-            strength=max(0.05, min(1.0, float(body.get("strength") or 1.0))),
+            strength=strength,
             created_at=now,
             last_accessed=now,
         )
         self.repo.upsert_memory(memory)
+        if linked_elem is not None:
+            self.repo.link_memory_element(memory.id, linked_elem.id, "")
 
         element_name = (body.get("concept_name") or body.get("element_name") or "").strip()
         if element_name:
@@ -274,16 +323,39 @@ class MemoryWebAPI:
     async def api_update_memory(self):
         body = await request.get_json()
         memory_id = body.get("id")
-        strength = body.get("strength")
-        ok = self.repo.update_memory_fields(
-            memory_id,
-            content=body.get("content"),
-            details=body.get("details"),
-            emotion=body.get("emotion"),
-            strength=float(strength) if strength is not None else None,
-        )
-        if not ok:
+        mem = self.repo.get_memory(memory_id)
+        if mem is None:
             return jsonify({"error": "not found"}), 404
+        try:
+            strength = _parse_strength(body.get("strength"), None)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        has_element_id = "element_id" in body
+        elem_id = str(body.get("element_id") or "").strip()
+        if has_element_id and elem_id:
+            elem = self.repo.get_element(elem_id)
+            if elem is None or elem.scope_id != mem.scope_id:
+                return jsonify({"error": "element_id not found"}), 400
+        content = body.get("content")
+        details = body.get("details")
+        emotion = body.get("emotion")
+        if any(v is not None for v in (content, details, emotion, strength)):
+            ok = self.repo.update_memory_fields(
+                memory_id,
+                content=content,
+                details=details,
+                emotion=emotion,
+                strength=strength,
+            )
+            if not ok:
+                logger.debug("update_memory_fields 未更新记录 %s", memory_id)
+        if has_element_id:
+            if not elem_id:
+                self.repo.replace_memory_elements(memory_id, None)
+            else:
+                current_links = self.repo.get_memory_elements(memory_id)
+                if not any(e.id == elem_id for e, _role in current_links):
+                    self.repo.replace_memory_elements(memory_id, elem_id)
         return jsonify({"ok": True})
 
     async def api_delete_memory(self):
@@ -324,17 +396,37 @@ class MemoryWebAPI:
             )
         return jsonify({"connections": result})
 
+    def _resolve_existing_element(self, scope: str, value: str):
+        """按内部 ID 或本 scope 内精确名称解析已有要素，找不到返回 None。"""
+        value = str(value or "").strip()
+        if not value:
+            return None
+        elem = self.repo.get_element(value)
+        if elem is not None and elem.scope_id == scope:
+            return elem
+        for other in self.repo.list_elements(scope):
+            if other.name == value:
+                return other
+        return None
+
     async def api_create_connection(self):
         body = await request.get_json()
         scope = _scope_of(body.get("group_id"))
         from_e = body.get("from_element") or body.get("from_concept")
         to_e = body.get("to_element") or body.get("to_concept")
         relation = (body.get("relation") or "").strip()
-        if not from_e or not to_e:
+        from_ref = str(from_e or "").strip()
+        to_ref = str(to_e or "").strip()
+        if not from_ref or not to_ref:
             return jsonify({"error": "from_element and to_element required"}), 400
-        # 允许按名称创建（前端旧字段传名称）
-        src = self.repo.get_or_create_element(scope, str(from_e), "trait", time.time())
-        dst = self.repo.get_or_create_element(scope, str(to_e), "trait", time.time())
+        src = self._resolve_existing_element(scope, from_ref)
+        if src is None:
+            return jsonify({"error": "from_element not found"}), 400
+        dst = self._resolve_existing_element(scope, to_ref)
+        if dst is None:
+            if _ELEMENT_ID_RE.match(to_ref):
+                return jsonify({"error": "to_element not found"}), 400
+            dst = self.repo.get_or_create_element(scope, to_ref, "trait", time.time())
         self.repo.upsert_connection(src.id, dst.id, relation or "关联", time.time())
         return jsonify({"id": self._conn_id(src.id, dst.id)})
 
@@ -367,12 +459,17 @@ class MemoryWebAPI:
         scope = _scope_of(group_id)
         if person:
             return self._person_payload(scope, person)
-        people = [
-            {"element_id": e.id, "name": e.name}
-            for e in self.repo.list_elements(scope)
-            if e.category == "person"
-        ]
-        return jsonify({"people": people})
+        people_by_name: dict[str, dict] = {}
+        for e in self.repo.list_elements(scope):
+            if e.category == "person" and e.name not in people_by_name:
+                people_by_name[e.name] = {"element_id": e.id, "name": e.name}
+        for imp in self.repo.list_impressions(scope):
+            if imp.subject not in people_by_name:
+                people_by_name[imp.subject] = {
+                    "element_id": "",
+                    "name": imp.subject,
+                }
+        return jsonify({"people": list(people_by_name.values())})
 
     async def api_create_impression(self):
         body = await request.get_json()
@@ -398,10 +495,17 @@ class MemoryWebAPI:
     async def api_adjust_impression(self):
         body = await request.get_json()
         scope = _scope_of(body.get("group_id"))
-        person = body.get("person")
-        delta = body.get("delta")
+        person = str(body.get("person") or "").strip()
+        if not person:
+            return jsonify({"error": "person required"}), 400
         try:
-            new_score = self.repo.adjust_impression(scope, str(person), float(delta), time.time())
+            delta = float(body.get("delta"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "invalid delta"}), 400
+        if not math.isfinite(delta):
+            return jsonify({"error": "invalid delta"}), 400
+        try:
+            new_score = self.repo.adjust_impression(scope, person, delta, time.time())
             return jsonify({"score": new_score, "score_desc": score_verbal(new_score)})
         except Exception as e:
             return jsonify({"error": str(e)}), 400

@@ -44,11 +44,17 @@ LLM 也会自动调用 `create_memory`、`recall_memory`、`delete_memory`、`ad
 
 ## 配置要点
 
+- `llm_provider`：整理记忆用的对话模型，在 WebUI 插件配置页通过下拉框选择（保存的是提供商实例 ID）。留空时使用当前默认对话模型。
+- `embedding_provider`：语义召回用的嵌入模型，在 WebUI 插件配置页通过下拉框选择（AstrBot v4.30.4 及以上；更老版本的 WebUI 中该字段显示为普通输入框，可手动填写提供商实例 ID）。留空时自动使用第一个已启用的嵌入提供商，没有则跳过语义召回。
+- `enable_embedding_recall`：开启语义召回（需有可用的嵌入模型；`embedding_provider` 留空会自动使用第一个已启用的嵌入提供商，仅在没有可用嵌入提供商或匹配失败/计算失败时跳过语义召回，不影响关键词与图谱召回）。
 - `recall_weight_keyword / semantic / graph`：召回权重，可调、自动归一。
 - `group_chat_memory_mode`：群聊记忆收集范围（at_only 仅 @机器人 的消息；all 收全部群消息）。
-- `enable_embedding_recall`：开启语义召回（需 AstrBot 可用的 embedding provider）。
 - `formation_idle_flush_seconds` / `topic_message_threshold`：会话分析触发时机。
 - `memory_injection_threshold`：注入上下文的最低相关度。
+
+**旧配置兼容**：`llm_provider` / `embedding_provider` 的旧值（例如旧版默认值 `openai`、提供商源 ID、适配器 type/provider、模型名或提供商名称）只按提供商配置与元数据中可读取的字段（实例 ID、源 ID、适配器 type/provider/model、名称等）匹配；旧默认值 `openai` 会按该字段宽松匹配。若手填的是纯显示名且不在这些可读取字段中，无法可靠识别，会按未命中处理：`llm_provider` 记录告警并回退当前默认对话模型，`embedding_provider` 记录告警并跳过语义召回（不会用对话模型顶替嵌入模型）。
+
+**升级兼容说明（群聊隔离）**：关闭 `enable_group_isolation` 后，群聊与私聊统一使用 `default` 空间（旧版关闭隔离时群聊仍可能按群号写入各自的 scope）。旧群号 scope 中的历史数据不会自动合并，也不会被删除。插件启动时会检测 `memories`、`elements`、`impressions`、`sessions`、`raw_messages` 五张表中是否存在非 `default` 的 scope，关闭隔离时如发现旧数据会输出告警。如需继续访问旧群记忆，可恢复 `enable_group_isolation=true`，或在备份后手动将旧 scope 的 `scope_id` 迁移为 `default`。
 
 全部配置项与默认值见 `_conf_schema.json` 及 WebUI 插件配置页。
 
